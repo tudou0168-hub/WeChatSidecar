@@ -581,14 +581,13 @@ function ModelSettings({
   const presets: [string, string][] = [
     ["OpenAI", "https://api.openai.com/v1"],
     ["DeepSeek", "https://api.deepseek.com/v1"],
-    ["LM Studio", "http://127.0.0.1:1234/v1"],
     ["Hermes", "http://127.0.0.1:8645/v1"],
   ];
   return (
     <section className="prefs scroll">
       <h2>模型设置</h2>
       <p>
-        使用 OpenAI 兼容的 Chat Completions 接口。密钥存入系统凭据库，不写入设置文件，也不显示在界面上。
+        使用云端 OpenAI 兼容的 Chat Completions 接口，或本机 Hermes Agent 代理；不连接本地 LM Studio。密钥存入系统凭据库，不写入设置文件，也不显示在界面上。
       </p>
       <label>服务地址（Base URL）</label>
       <input
@@ -655,7 +654,7 @@ function ModelSettings({
         </button>
       )}
       <p className="hint">
-        Hermes 默认使用本机代理端口 8645（需填写 Hermes 的 proxy_token 作为 API Key）；LM Studio 默认端口 1234，本机地址可留空密钥。请按实际监听端口修改地址；未验证服务是否已启动。不启用则不会发起任何模型请求。
+        云端服务选择 OpenAI / DeepSeek 预设或填写其他兼容地址，并填入对应 API Key；只接入 Hermes Agent 时选择 Hermes 预设（本机代理默认 8645），填入 Hermes 的 proxy_token 作为 API Key。请按实际服务地址修改；未验证服务是否已启动。不勾选启用则不会发起任何模型请求。
       </p>
     </section>
   );
