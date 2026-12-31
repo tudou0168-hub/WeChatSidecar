@@ -9,6 +9,8 @@ node --test src/upstream/agent/test/*.mjs tests/*.mjs
 (cd src-tauri && cargo test --locked --release)
 swiftc -swift-version 5 -O src-tauri/mac/{Recognition,Sample}.swift tests/RecognitionTest.swift -o .cache/vision-test
 .cache/vision-test
+swiftc -swift-version 5 -O src-tauri/mac/*.swift tests/FillCheck.swift -o .cache/fill-check
+.cache/fill-check
 if [[ "${1:-}" == "--windows" ]]; then
   for suite in WindowCheck Transitions; do
     swiftc -swift-version 5 -O src-tauri/mac/*.swift "tests/$suite.swift" -o ".cache/$suite"

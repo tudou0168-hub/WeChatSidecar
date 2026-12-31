@@ -6,6 +6,8 @@ pub struct FillOutcome {
     pub status: String,
     #[serde(default)]
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
 }
 
 pub trait WindowReader {
@@ -14,6 +16,7 @@ pub trait WindowReader {
         Ok(FillOutcome {
             status: "unsupported".into(),
             message: "当前系统不支持安全填入，请手动粘贴（已复制）。".into(),
+            diagnostic: None,
         })
     }
 }

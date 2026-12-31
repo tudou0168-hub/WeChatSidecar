@@ -290,12 +290,12 @@ fn check_fill_target(snapshot: Option<&Snapshot>, expected_customer: &str) -> Re
 }
 
 #[tauri::command]
-fn fill_reply(
+async fn fill_reply(
     app: tauri::AppHandle,
     customer: String,
     text: String,
 ) -> Result<FillOutcome, String> {
-    let text = text.trim();
+    let text = text.trim().to_string();
     if text.is_empty() {
         return Err("回复内容为空".into());
     }
@@ -304,7 +304,10 @@ fn fill_reply(
     }
     let snapshot = CURRENT.lock().ok().and_then(|s| s.clone());
     check_fill_target(snapshot.as_ref(), &customer)?;
-    Desktop::fill(&app, &customer, text)
+    // The Swift fill callback needs the main loop alive, so never block the main thread here.
+    tauri::async_runtime::spawn_blocking(move || Desktop::fill(&app, &customer, &text))
+        .await
+        .map_err(|e| format!("填入任务失败，请手动粘贴（已复制）：{e}"))?
 }
 
 fn main() {

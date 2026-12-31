@@ -751,22 +751,24 @@ function ReplyCard({
         aria-label={`${REPLY_LABELS[kind]}回复`}
       />
       <div className="reply-actions">
-        <button className="secondary" onClick={onCopy}>
-          {copied ? <Check size={14} /> : <Copy size={14} />}
-          {copied ? "已复制" : "复制"}
-        </button>
-        <button
-          className="primary small"
-          disabled={!canFillNow || !text.trim()}
-          onClick={onFill}
-          title={
-            canFillNow
-              ? "只填入微信输入框，不按回车、不发送"
-              : "客户或识别状态已变化，请重新分析"
-          }
-        >
-          放进微信
-        </button>
+        <div className="reply-main-actions">
+          <button className="secondary" onClick={onCopy}>
+            {copied ? <Check size={14} /> : <Copy size={14} />}
+            {copied ? "已复制" : "复制"}
+          </button>
+          <button
+            className="primary small"
+            disabled={!canFillNow || !text.trim()}
+            onClick={onFill}
+            title={
+              canFillNow
+                ? "只填入微信输入框，不按回车、不发送"
+                : "客户或识别状态已变化，请重新分析"
+            }
+          >
+            放进微信
+          </button>
+        </div>
         {styleLearning && (
           <button
             className="secondary"
@@ -804,6 +806,7 @@ function AssistantPanel({
   const [analyzing, setAnalyzing] = useState(false);
   const [error, setError] = useState("");
   const [msg, setMsg] = useState("");
+  const [fillDiag, setFillDiag] = useState("");
   const [copiedKind, setCopiedKind] = useState<ReplyKind | "">("");
   const [styleSaved, setStyleSaved] = useState<ReplyKind[]>([]);
   const [accessDenied, setAccessDenied] = useState(false);
@@ -843,6 +846,7 @@ function AssistantPanel({
     setAnalyzing(true);
     setError("");
     setMsg("");
+    setFillDiag("");
     setStyleSaved([]);
     const messages: Pick<Message, "side" | "text">[] = visibleLines;
     const requestFingerprint = conversationFingerprint(messages);
@@ -883,6 +887,7 @@ function AssistantPanel({
     const text = analysis.replies[kind].text.trim();
     if (!text) return;
     setAccessDenied(false);
+    setFillDiag("");
     let copiedOk = true;
     try {
       await navigator.clipboard.writeText(text);
@@ -907,6 +912,7 @@ function AssistantPanel({
         text,
       });
       setMsg(fillOutcomeMessage(outcome.status, outcome.message, copiedOk));
+      setFillDiag(outcome.diagnostic ?? "");
       if (outcome.status === "denied") setAccessDenied(true);
     } catch (e) {
       setMsg(fillOutcomeMessage("error", String(e), copiedOk));
@@ -1024,6 +1030,21 @@ function AssistantPanel({
             </>
           )}
           {msg && <div className="notice ok">{msg}</div>}
+          {fillDiag && (
+            <div className="fill-diag">
+              <code>{fillDiag}</code>
+              <button
+                className="secondary"
+                onClick={() => {
+                  void navigator.clipboard
+                    .writeText(fillDiag)
+                    .catch(() => setMsg("复制诊断失败，请手动选中诊断信息。"));
+                }}
+              >
+                复制诊断
+              </button>
+            </div>
+          )}
           {accessDenied && (
             <button className="secondary" onClick={onOpenAccessibility}>
               打开辅助功能设置

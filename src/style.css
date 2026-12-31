@@ -662,7 +662,36 @@ button:disabled {
 .reply-actions {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 6px;
+}
+.reply-main-actions {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 6px;
+}
+.reply-main-actions button {
+  white-space: nowrap;
+}
+.fill-diag {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 6px;
+}
+.fill-diag code {
+  flex: 1;
+  padding: 4px 6px;
+  border-radius: 6px;
+  background: var(--soft, rgba(127, 127, 127, 0.1));
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.fill-diag button {
+  flex: none;
+  white-space: nowrap;
 }
 .prefs.scroll {
   flex: 1;

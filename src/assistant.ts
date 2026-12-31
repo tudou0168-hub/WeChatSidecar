@@ -25,7 +25,7 @@ export type AnalysisCacheEntry = {
   fingerprint: string;
 };
 export const ANALYSIS_CACHE_LIMIT = 8;
-export type FillOutcome = { status: string; message: string };
+export type FillOutcome = { status: string; message: string; diagnostic?: string };
 export type SettingsView = {
   endpoint: string;
   model: string;

@@ -419,10 +419,111 @@ public func action(
 
 // MARK: - Safe one-click fill
 
-private func fillCallback(_ status: String, _ message: String, _ sink: Sink) {
-  let payload: [String: String] = ["status": status, "message": message]
-  guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
-  String(decoding: data, as: UTF8.self).withCString { sink($0) }
+private struct FillResult {
+  let status: String
+  let message: String
+  let diagnostic: String
+}
+
+private struct AXFetch {
+  let code: AXError
+  let value: CFTypeRef?
+}
+
+private struct FillCandidate {
+  let element: AXUIElement
+  let role: String
+  let frame: CGRect
+  let score: Double
+}
+
+enum InputOCRClass: Equatable {
+  case empty
+  case content(String)
+}
+
+private enum Readback {
+  case matched
+  case empty
+  case mismatch
+  case unknown
+}
+
+// Pure helpers kept internal so FillCheck.swift can test them offline.
+func fillNormalize(_ text: String) -> String {
+  let drop = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
+  return String(
+    text.unicodeScalars.filter { !drop.contains($0) }.map(Character.init)
+  )
+}
+
+func fillLooksLikePlaceholder(_ text: String, placeholder: String) -> Bool {
+  let n = fillNormalize(text)
+  let p = fillNormalize(placeholder)
+  guard !n.isEmpty else { return true }
+  if !p.isEmpty {
+    return n == p || p.contains(n) || n.contains(p)
+  }
+  let phrases = [
+    "输入消息", "发送消息", "输入内容", "输入文字", "按住说话", "说点什么", "聊点什么", "输入",
+  ]
+  return phrases.contains { n == $0 || (n.hasPrefix($0) && n.count <= $0.count + 4) }
+}
+
+func classifyInputOCR(_ texts: [String], placeholder: String) -> InputOCRClass {
+  let cleaned = texts.map(normalizedTitle).filter { !$0.isEmpty }
+  if cleaned.isEmpty { return .empty }
+  if cleaned.allSatisfy({ fillLooksLikePlaceholder($0, placeholder: placeholder) }) {
+    return .empty
+  }
+  return .content(cleaned.joined(separator: " "))
+}
+
+func fillOCRMatches(_ recognized: String, _ expected: String) -> Bool {
+  let a = fillNormalize(recognized)
+  let b = fillNormalize(expected)
+  return !a.isEmpty && !b.isEmpty && a == b
+}
+
+func canDirectType(_ text: String) -> Bool {
+  !text.isEmpty
+    && text.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) }
+}
+
+private func axErrorName(_ code: AXError) -> String {
+  switch code.rawValue {
+  case 0: return "ok"
+  case -25200: return "failure(-25200)"
+  case -25201: return "illegalArgument(-25201)"
+  case -25202: return "invalidUIElement(-25202)"
+  case -25204: return "cannotComplete(-25204)"
+  case -25205: return "attributeUnsupported(-25205)"
+  case -25206: return "actionUnsupported(-25206)"
+  case -25211: return "apiDisabled(-25211)"
+  case -25212: return "noValue(-25212)"
+  case -25213: return "parameterizedAttributeUnsupported(-25213)"
+  default: return "AX(\(code.rawValue))"
+  }
+}
+
+private func axFetch(_ element: AXUIElement, _ attribute: String) -> AXFetch {
+  var raw: CFTypeRef?
+  let code = AXUIElementCopyAttributeValue(element, attribute as CFString, &raw)
+  return AXFetch(code: code, value: raw)
+}
+
+private func axElementList(_ value: CFTypeRef?) -> [AXUIElement] {
+  guard let value, CFGetTypeID(value) == CFArrayGetTypeID() else { return [] }
+  let array = value as! CFArray
+  var result: [AXUIElement] = []
+  for i in 0..<CFArrayGetCount(array) {
+    guard let raw = CFArrayGetValueAtIndex(array, i) else { continue }
+    let item = unsafeBitCast(raw, to: CFTypeRef.self)
+    if CFGetTypeID(item) == AXUIElementGetTypeID() {
+      result.append(unsafeBitCast(raw, to: AXUIElement.self))
+    }
+  }
+  return result
 }
 
 private func axValue(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
@@ -461,14 +562,6 @@ private func axFrame(_ element: AXUIElement) -> CGRect? {
     AXValueGetValue(sv as! AXValue, .cgSize, &size)
   else { return nil }
   return CGRect(origin: point, size: size)
-}
-
-private func axString(_ element: AXUIElement, _ attribute: String) -> (ok: Bool, value: String?) {
-  var raw: CFTypeRef?
-  let code = AXUIElementCopyAttributeValue(element, attribute as CFString, &raw)
-  guard code == .success else { return (false, nil) }
-  if let text = raw as? String { return (true, text) }
-  return raw == nil ? (true, nil) : (false, nil)
 }
 
 private func normalizedTitle(_ text: String) -> String {
@@ -512,106 +605,808 @@ private func freshCustomerTitle(_ completion: @escaping (String?) -> Void) {
   }
 }
 
-private func pasteIntoWeChat(_ running: NSRunningApplication, _ text: String) -> Bool {
-  guard let front = NSWorkspace.shared.frontmostApplication,
-    front.processIdentifier == running.processIdentifier
+private func fillCallback(
+  _ status: String, _ message: String, _ diagnostic: String = "", _ sink: Sink
+) {
+  var payload: [String: String] = ["status": status, "message": message]
+  if !diagnostic.isEmpty { payload["diagnostic"] = diagnostic }
+  guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+  String(decoding: data, as: UTF8.self).withCString { sink($0) }
+}
+
+private func axFrameMatches(_ ax: CGRect, _ appKit: CGRect) -> Bool {
+  let height = NSScreen.screens.first?.frame.maxY ?? 0
+  let converted = CGRect(
+    x: ax.minX, y: height - ax.maxY, width: ax.width, height: ax.height)
+  return abs(converted.minX - appKit.minX) < 48
+    && abs(converted.minY - appKit.minY) < 48
+    && abs(converted.width - appKit.width) < 64
+    && abs(converted.height - appKit.height) < 64
+}
+
+private func locateWindow(
+  _ app: AXUIElement, _ target: Target
+) -> (window: AXUIElement?, diagnostic: String) {
+  _ = AXUIElementSetMessagingTimeout(app, 0.25)
+  var labels: [String] = []
+  var match: AXUIElement?
+  func consider(_ raw: CFTypeRef?, _ label: String) {
+    guard match == nil, let element = axElement(raw) else { return }
+    _ = AXUIElementSetMessagingTimeout(element, 0.25)
+    guard let frame = axFrame(element) else {
+      labels.append("\(label)=noFrame")
+      return
+    }
+    if axFrameMatches(frame, target.frame) {
+      match = element
+      labels.append("\(label)=match")
+    } else {
+      labels.append("\(label)=mismatch")
+    }
+  }
+  consider(axFetch(app, kAXFocusedWindowAttribute).value, "focused")
+  consider(axFetch(app, kAXMainWindowAttribute).value, "main")
+  let windows = axFetch(app, kAXWindowsAttribute)
+  if windows.code == .success {
+    let list = axElementList(windows.value)
+    labels.append("windows=\(list.count)")
+    for (i, w) in list.enumerated() { consider(w, "w\(i)") }
+  } else {
+    labels.append("windows=\(axErrorName(windows.code))")
+  }
+  return (match, labels.joined(separator: ","))
+}
+
+private func isSearchLike(_ subrole: String, _ placeholder: String, _ title: String) -> Bool {
+  let p = placeholder.lowercased()
+  let t = title.lowercased()
+  return subrole == "AXSearchField"
+    || placeholder.contains("搜") || placeholder.contains("查找")
+    || p.contains("search") || t.contains("搜") || t.contains("查找") || t.contains("search")
+}
+
+private func isPlausibleInputFrame(_ frame: CGRect, _ window: CGRect) -> Bool {
+  guard frame.width >= 90, frame.height >= 16, frame.height <= window.height * 0.55 else {
+    return false
+  }
+  guard window.insetBy(dx: -4, dy: -4).contains(
+    CGPoint(x: frame.midX, y: frame.midY))
   else { return false }
+  return frame.midY > window.minY + window.height * 0.48
+    && frame.midX > window.minX + window.width * 0.18
+}
+
+private func collectInputs(
+  root: AXUIElement, windowFrame: CGRect, focused: AXUIElement?
+) -> [FillCandidate] {
+  var found: [FillCandidate] = []
+  var visited = 0
+  func walk(_ element: AXUIElement, depth: Int) {
+    guard depth <= 12, visited < 500 else { return }
+    visited += 1
+    _ = AXUIElementSetMessagingTimeout(element, 0.25)
+    let role = axText(element, kAXRoleAttribute) ?? ""
+    if let frame = axFrame(element), isPlausibleInputFrame(frame, windowFrame),
+      role == "AXTextArea" || role == "AXTextField"
+    {
+      let subrole = axText(element, kAXSubroleAttribute) ?? ""
+      let placeholder = axText(element, kAXPlaceholderValueAttribute) ?? ""
+      let title = axText(element, kAXTitleAttribute) ?? ""
+      if !isSearchLike(subrole, placeholder, title) {
+        var score = role == "AXTextArea" ? 100.0 : 40.0
+        score += Double(min(frame.width, 800)) / 20.0
+        score += Double(frame.midY - windowFrame.midY) / 10.0
+        if let focused, CFEqual(element, focused) { score += 1000 }
+        found.append(
+          FillCandidate(element: element, role: role, frame: frame, score: score))
+      }
+    }
+    if let children = axFetch(element, kAXChildrenAttribute).value {
+      for child in axElementList(children) { walk(child, depth: depth + 1) }
+    }
+  }
+  walk(root, depth: 0)
+  return found.sorted { $0.score > $1.score }
+}
+
+private func currentInput(
+  _ app: AXUIElement, _ field: AXUIElement, _ frame: CGRect
+) -> AXUIElement? {
+  let fetched = axFetch(app, kAXFocusedUIElementAttribute)
+  guard fetched.code == .success, let focused = axElement(fetched.value) else { return nil }
+  if CFEqual(focused, field) { return focused }
+  let role = axText(focused, kAXRoleAttribute) ?? ""
+  guard role == "AXTextArea" || role == "AXTextField", let f = axFrame(focused),
+    abs(f.midX - frame.midX) < 28, abs(f.midY - frame.midY) < 28
+  else { return nil }
+  return focused
+}
+
+private func capTitle() async -> String? {
+  await withCheckedContinuation { continuation in
+    freshCustomerTitle { continuation.resume(returning: $0) }
+  }
+}
+
+private func captureTarget(_ target: Target) async -> CGImage? {
+  await withCheckedContinuation { continuation in
+    WeChatWindow.fetch(target.id) { window in
+      guard let window else {
+        continuation.resume(returning: nil)
+        return
+      }
+      WeChatWindow.capture(window, size: target.frame.size) { image in
+        continuation.resume(returning: image)
+      }
+    }
+  }
+}
+
+private func waitFrontmost(_ running: NSRunningApplication) async -> Bool {
+  for attempt in 0..<16 {
+    if NSWorkspace.shared.frontmostApplication?.processIdentifier == running.processIdentifier {
+      return true
+    }
+    if attempt < 15 { try? await Task.sleep(nanoseconds: 100_000_000) }
+  }
+  return false
+}
+
+private func inputRegion(
+  field: CGRect, windowAX: CGRect, size: CGSize
+) -> CGRect {
+  let local = CGRect(
+    x: field.minX - windowAX.minX, y: field.minY - windowAX.minY,
+    width: field.width, height: field.height)
+  return local.insetBy(dx: -6, dy: -4).intersection(CGRect(origin: .zero, size: size))
+}
+
+private func ocrInput(
+  _ target: Target, _ windowAX: CGRect, _ fieldFrame: CGRect, _ placeholder: String
+) async -> (classification: InputOCRClass?, diagnostic: String) {
+  guard WeChatWindow.current()?.id == target.id else {
+    return (nil, "OCR=windowChanged")
+  }
+  guard let image = await captureTarget(target) else {
+    return (nil, "OCR=captureFail")
+  }
+  let region = inputRegion(field: fieldFrame, windowAX: windowAX, size: target.frame.size)
+  guard region.width > 40, region.height > 12 else {
+    return (nil, "OCR=regionSmall")
+  }
+  let marks = (try? VisionReader.marks(image, in: region, size: target.frame.size)) ?? []
+  let texts = marks.map(\.text).filter { !$0.isEmpty }
+  let classification = classifyInputOCR(texts, placeholder: placeholder)
+  let label: String
+  switch classification {
+  case .empty: label = "OCR=emptyOrPlaceholder"
+  case .content: label = "OCR=text"
+  }
+  return (classification, label)
+}
+
+private func clickAt(_ point: CGPoint, pid: pid_t) -> Bool {
+  guard
+    let source = CGEventSource(stateID: .combinedSessionState),
+    let move = CGEvent(
+      mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: point,
+      mouseButton: .left),
+    let down = CGEvent(
+      mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: point,
+      mouseButton: .left),
+    let up = CGEvent(
+      mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: point,
+      mouseButton: .left)
+  else { return false }
+  if CGPreflightPostEventAccess() {
+    move.post(tap: .cghidEventTap)
+    usleep(20_000)
+    down.post(tap: .cghidEventTap)
+    usleep(35_000)
+    up.post(tap: .cghidEventTap)
+  } else {
+    move.postToPid(pid)
+    usleep(20_000)
+    down.postToPid(pid)
+    usleep(35_000)
+    up.postToPid(pid)
+  }
+  return true
+}
+
+private func postPaste(_ text: String, pid: pid_t) -> Bool {
   let pasteboard = NSPasteboard.general
   if pasteboard.string(forType: .string) != text {
     pasteboard.clearContents()
     guard pasteboard.setString(text, forType: .string) else { return false }
   }
-  let source = CGEventSource(stateID: .combinedSessionState)
   guard
+    let source = CGEventSource(stateID: .combinedSessionState),
     let down = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: true),
     let up = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: false)
   else { return false }
   down.flags = .maskCommand
   up.flags = .maskCommand
-  down.post(tap: .cghidEventTap)
-  usleep(50_000)
-  up.post(tap: .cghidEventTap)
+  if CGPreflightPostEventAccess() {
+    down.post(tap: .cghidEventTap)
+    usleep(50_000)
+    up.post(tap: .cghidEventTap)
+  } else {
+    down.postToPid(pid)
+    usleep(50_000)
+    up.postToPid(pid)
+  }
   return true
 }
 
-private func performFill(
-  _ running: NSRunningApplication, _ text: String,
-  _ callback: @escaping @convention(c) (UnsafePointer<CChar>) -> Void
-) {
-  guard let front = NSWorkspace.shared.frontmostApplication,
-    front.processIdentifier == running.processIdentifier
-  else {
-    fillCallback("unsafe", "未能切换到微信窗口，未填入；已保留复制。", callback)
-    return
-  }
-  let app = AXUIElementCreateApplication(running.processIdentifier)
+private func postUnicodeChar(_ character: Character, source: CGEventSource, pid: pid_t) -> Bool {
+  let units = Array(String(character).utf16)
   guard
-    let window = axElement(axValue(app, kAXFocusedWindowAttribute))
-      ?? axElement(axValue(app, kAXMainWindowAttribute))
-  else {
-    fillCallback("unsafe", "无法确认微信当前窗口，未填入；已保留复制。", callback)
-    return
+    let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+    let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false)
+  else { return false }
+  units.withUnsafeBufferPointer { buffer in
+    guard let base = buffer.baseAddress else { return }
+    down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: base)
+    up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: base)
   }
-  guard let focused = axElement(axValue(app, kAXFocusedUIElementAttribute)) else {
-    fillCallback("unsafe", "请先在微信聊天输入框点一下，再点填入；已保留复制。", callback)
-    return
-  }
-  let role = axText(focused, kAXRoleAttribute) ?? ""
-  let placeholder = axText(focused, kAXPlaceholderValueAttribute) ?? ""
-  let isInput =
-    role == "AXTextArea"
-    || (role == "AXTextField" && !placeholder.contains("搜") && !placeholder.contains("查找"))
-  guard isInput else {
-    fillCallback("unsafe", "当前焦点不是微信聊天输入框，未填入；已保留复制。", callback)
-    return
-  }
-  guard let focusedWindow = axParentWindow(focused),
-    CFEqual(focusedWindow, window)
-  else {
-    fillCallback("unsafe", "无法确认输入框属于当前微信窗口，未填入；已保留复制。", callback)
-    return
-  }
-  guard let windowFrame = axFrame(window), let fieldFrame = axFrame(focused),
-    fieldFrame.midY > windowFrame.minY + windowFrame.height * 0.45
-  else {
-    fillCallback("unsafe", "当前焦点不在聊天输入区，未填入；已保留复制。", callback)
-    return
-  }
-  let before = axString(focused, kAXValueAttribute)
-  guard before.ok else {
-    fillCallback("unsafe", "无法确认输入框是否为空，未写入；已保留复制。", callback)
-    return
-  }
-  if let existing = before.value, !existing.isEmpty {
-    fillCallback("occupied", "微信输入框已有内容，未覆盖；已保留复制。", callback)
-    return
-  }
-  // AXValue writes are rejected by WeChat's custom editor; paste only after
-  // confirming WeChat is frontmost and the field is empty, then read it back.
-  guard pasteIntoWeChat(running, text) else {
-    fillCallback("unsafe", "未能向微信输入框发送粘贴，未填入；已保留复制。", callback)
-    return
-  }
-  usleep(350_000)
-  let afterFocused =
-    axElement(axValue(app, kAXFocusedUIElementAttribute)) ?? focused
-  let after = axString(afterFocused, kAXValueAttribute)
-  guard after.ok else {
-    fillCallback("unsafe", "已尝试填入，但无法校验输入内容，请核对；未发送，已保留复制。", callback)
-    return
-  }
-  let value = after.value ?? ""
-  if value == text {
-    fillCallback("filled", "已填入微信输入框，请核对后由您本人发送。", callback)
-  } else if value.isEmpty {
-    fillCallback("unsafe", "微信输入框未接受粘贴，请手动粘贴；已保留复制。", callback)
+  if CGPreflightPostEventAccess() {
+    down.post(tap: .cghidEventTap)
+    usleep(8_000)
+    up.post(tap: .cghidEventTap)
   } else {
-    fillCallback("unsafe", "填入后内容校验不一致，请核对微信输入框；未发送，已保留复制。", callback)
+    down.postToPid(pid)
+    usleep(8_000)
+    up.postToPid(pid)
+  }
+  usleep(14_000)
+  return true
+}
+
+private func readbackAX(
+  _ field: AXUIElement, _ expected: String
+) -> (Readback, String) {
+  let fetched = axFetch(field, kAXValueAttribute)
+  if fetched.code == .success, let value = fetched.value as? String {
+    if value == expected { return (.matched, "AX:match") }
+    if value.isEmpty { return (.empty, "AX:empty") }
+    return (.mismatch, "AX:other")
+  }
+  if fetched.code == .success {
+    return (.unknown, "AXValue=nonString")
+  }
+  if fetched.code.rawValue == -25205 || fetched.code.rawValue == -25212 {
+    return (.unknown, "AXValue=\(axErrorName(fetched.code))")
+  }
+  return (.unknown, "AXValue=\(axErrorName(fetched.code))")
+}
+
+private func verifyInput(
+  _ target: Target, _ windowAX: CGRect, _ field: AXUIElement, _ fieldFrame: CGRect,
+  _ placeholder: String, _ expected: String
+) async -> (Readback, String) {
+  let ax = readbackAX(field, expected)
+  switch ax.0 {
+  case .matched, .empty, .mismatch:
+    return ax
+  case .unknown:
+    let ocr = await ocrInput(target, windowAX, fieldFrame, placeholder)
+    guard let classification = ocr.classification else {
+      return (.unknown, "\(ax.1),\(ocr.diagnostic)")
+    }
+    switch classification {
+    case .empty:
+      return (.empty, "\(ax.1),\(ocr.diagnostic)")
+    case .content(let text):
+      if fillOCRMatches(text, expected) {
+        return (.matched, "\(ax.1),\(ocr.diagnostic):match")
+      }
+      return (.mismatch, "\(ax.1),\(ocr.diagnostic):other")
+    }
   }
 }
 
-/// Confirms a fresh frame still shows the expected customer, focuses WeChat,
-/// pastes only into a confirmed empty chat input, verifies it, and never sends.
+private func typeDirectly(
+  _ running: NSRunningApplication, _ target: Target, _ app: AXUIElement,
+  _ field: AXUIElement, _ fieldFrame: CGRect, _ windowAX: CGRect,
+  _ placeholder: String, _ text: String
+) async -> FillResult {
+  guard canDirectType(text) else {
+    return FillResult(
+      status: "unsafe",
+      message: "粘贴未生效；内容含换行或特殊控制字符，未直接输入；已保留复制，请手动粘贴。",
+      diagnostic: "type=controlChars")
+  }
+  guard
+    let source = CGEventSource(stateID: .combinedSessionState)
+  else {
+    return FillResult(
+      status: "unsafe", message: "无法创建输入事件；已保留复制，请手动粘贴。",
+      diagnostic: "type=noEventSource")
+  }
+  for character in text {
+    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == running.processIdentifier,
+      WeChatWindow.current()?.id == target.id,
+      currentInput(app, field, fieldFrame) != nil
+    else {
+      return FillResult(
+        status: "unsafe",
+        message: "输入过程中焦点或窗口发生变化，已立即停止；请核对输入框；未发送，已保留复制。",
+        diagnostic: "type=abortedFocusChanged")
+    }
+    guard postUnicodeChar(character, source: source, pid: running.processIdentifier) else {
+      return FillResult(
+        status: "unsafe", message: "直接输入事件发送失败；未发送，已保留复制，请手动粘贴。",
+        diagnostic: "type=postFailed")
+    }
+    try? await Task.sleep(nanoseconds: 10_000_000)
+  }
+  try? await Task.sleep(nanoseconds: 300_000_000)
+  let verified = await verifyInput(
+    target, windowAX, field, fieldFrame, placeholder, text)
+  switch verified.0 {
+  case .matched:
+    return FillResult(
+      status: "filled", message: "已填入微信输入框，请核对后由您本人发送。",
+      diagnostic: "type=unicode,readback=\(verified.1)")
+  case .mismatch:
+    return FillResult(
+      status: "unsafe",
+      message: "直接输入后内容校验不一致，请核对微信输入框；未发送，已保留复制。",
+      diagnostic: "type=unicode,readback=\(verified.1)")
+  case .empty, .unknown:
+    return FillResult(
+      status: "unsafe",
+      message: "已尝试直接输入，但无法确认内容已写入，请核对输入框；未发送，已保留复制。",
+      diagnostic: "type=unicode,readback=\(verified.1)")
+  }
+}
+
+struct GeometricInput {
+  let rect: CGRect  // window capture points, origin top-left
+  let point: CGPoint  // screen point to focus the chat input
+}
+
+func geometricInput(_ windowFrame: CGRect) -> GeometricInput {
+  let w = windowFrame.width, h = windowFrame.height
+  let rect = CGRect(x: w * 0.36, y: h * 0.785, width: w * 0.58, height: h * 0.135)
+  let point = CGPoint(
+    x: windowFrame.minX + w * 0.60, y: windowFrame.minY + h * 0.845)
+  return GeometricInput(rect: rect, point: point)
+}
+
+private func ocrRegion(
+  _ target: Target, _ region: CGRect
+) async -> (InputOCRClass?, String) {
+  guard WeChatWindow.current()?.id == target.id else {
+    return (nil, "OCR=windowChanged")
+  }
+  guard let image = await captureTarget(target) else {
+    return (nil, "OCR=captureFail")
+  }
+  let marks = (try? VisionReader.marks(image, in: region, size: target.frame.size)) ?? []
+  let texts = marks.map(\.text).filter { !$0.isEmpty }
+  let classification = classifyInputOCR(texts, placeholder: "")
+  switch classification {
+  case .empty: return (classification, "OCR=empty")
+  case .content: return (classification, "OCR=text")
+  }
+}
+
+private func regionSignature(
+  _ image: CGImage, _ region: CGRect, _ windowSize: CGSize
+) -> [UInt8]? {
+  let sx = CGFloat(image.width) / windowSize.width
+  let sy = CGFloat(image.height) / windowSize.height
+  let px = CGRect(
+    x: region.minX * sx, y: region.minY * sy,
+    width: region.width * sx, height: region.height * sy
+  ).integral.intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
+  guard px.width >= 2, px.height >= 2, let cropped = image.cropping(to: px) else { return nil }
+  let w = min(cropped.width, 240), h = min(cropped.height, 120)
+  var buffer = [UInt8](repeating: 0, count: w * h * 4)
+  let ok = buffer.withUnsafeMutableBytes { raw -> Bool in
+    guard
+      let ctx = CGContext(
+        data: raw.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+    else { return false }
+    ctx.interpolationQuality = .low
+    ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: w, height: h))
+    return true
+  }
+  return ok ? buffer : nil
+}
+
+func changedFraction(_ a: [UInt8], _ b: [UInt8]) -> Double {
+  guard a.count == b.count, !a.isEmpty else { return 1 }
+  var changed = 0
+  var i = 0
+  while i + 3 < a.count {
+    if abs(Int(a[i]) - Int(b[i])) > 24 || abs(Int(a[i + 1]) - Int(b[i + 1])) > 24
+      || abs(Int(a[i + 2]) - Int(b[i + 2])) > 24
+    {
+      changed += 1
+    }
+    i += 4
+  }
+  return Double(changed) / Double(a.count / 4)
+}
+
+private func probePoint(_ point: CGPoint, pid: pid_t) -> String {
+  let sys = AXUIElementCreateSystemWide()
+  let app = AXUIElementCreateApplication(pid)
+  var parts: [String] = []
+  for (name, root) in [("sys", sys), ("app", app)] {
+    var found: AXUIElement?
+    let code = AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &found)
+    guard code == .success, let el = found else {
+      parts.append("\(name)=\(axErrorName(code))")
+      continue
+    }
+    let role = axText(el, kAXRoleAttribute) ?? "?"
+    let sub = axText(el, kAXSubroleAttribute) ?? ""
+    var settable: DarwinBoolean = false
+    _ = AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable)
+    var names: CFArray?
+    _ = AXUIElementCopyActionNames(el, &names)
+    let actions = (names as? [String])?.joined(separator: "|") ?? ""
+    parts.append("\(name)=\(role)/\(sub),set=\(settable.boolValue),act=\(actions)")
+  }
+  return parts.joined(separator: ";")
+}
+
+// WeChat 4.2 does not expose its chat input through Accessibility. Fall back to
+// its fixed bottom-right input geometry, OCR emptiness/readback, and screenshot
+// change detection so an unverified paste is never retried or overwritten.
+private func performGeometricFill(
+  _ running: NSRunningApplication, _ text: String, _ target: Target,
+  _ windowAX: CGRect, baseDiag: String
+) async -> FillResult {
+  let baseDiag =
+    "\(baseDiag),axTrusted=\(AXIsProcessTrusted()),postTrusted=\(CGPreflightPostEventAccess())"
+  let geo = geometricInput(windowAX)
+  let pointDiag = probePoint(geo.point, pid: running.processIdentifier)
+  if let pre = await ocrRegion(target, geo.rect).0 {
+    if case .content = pre {
+      return FillResult(
+        status: "occupied", message: "微信输入框已有内容，未覆盖；已保留复制。",
+        diagnostic: "\(baseDiag),geo=1,pre=occupied")
+    }
+  } else {
+    return FillResult(
+      status: "unsafe", message: "无法确认输入框是否为空，未写入；已保留复制。",
+      diagnostic: "\(baseDiag),geo=1,pre=unreadable")
+  }
+  guard clickAt(geo.point, pid: running.processIdentifier) else {
+    return FillResult(
+      status: "unsafe", message: "未能点击微信输入框，未填入；已保留复制。",
+      diagnostic: "\(baseDiag),geo=1,click=failed")
+  }
+  try? await Task.sleep(nanoseconds: 180_000_000)
+  guard NSWorkspace.shared.frontmostApplication?.processIdentifier == running.processIdentifier,
+    WeChatWindow.current()?.id == target.id
+  else {
+    return FillResult(
+      status: "unsafe", message: "点击后微信失去前台或窗口已切换，未填入；已保留复制。",
+      diagnostic: "\(baseDiag),geo=1,clicked=frontChanged")
+  }
+  guard let baselineImage = await captureTarget(target),
+    let baseline = regionSignature(baselineImage, geo.rect, target.frame.size)
+  else {
+    return FillResult(
+      status: "unsafe", message: "点击后无法截取输入区域，未填入；已保留复制。",
+      diagnostic: "\(baseDiag),geo=1,captureAfterClick=fail")
+  }
+  if let afterClick = await ocrRegion(target, geo.rect).0, case .content = afterClick {
+    return FillResult(
+      status: "occupied", message: "微信输入框已有内容，未覆盖；已保留复制。",
+      diagnostic: "\(baseDiag),geo=1,afterClick=occupied")
+  }
+  guard postPaste(text, pid: running.processIdentifier) else {
+    return FillResult(
+      status: "unsafe", message: "未能向微信输入框发送粘贴，未填入；已保留复制。",
+      diagnostic: "\(baseDiag),geo=1,paste=postFailed")
+  }
+  try? await Task.sleep(nanoseconds: 350_000_000)
+  var readback = await ocrRegion(target, geo.rect)
+  if case .empty = readback.0 {
+    try? await Task.sleep(nanoseconds: 180_000_000)
+    readback = await ocrRegion(target, geo.rect)
+  }
+  switch readback.0 {
+  case .content(let seen):
+    if fillOCRMatches(seen, text) {
+      return FillResult(
+        status: "filled", message: "已填入微信输入框，请核对后由您本人发送。",
+        diagnostic: "\(baseDiag),geo=1,paste=ok,readback=OCR:match,pt=\(pointDiag)")
+    }
+    return FillResult(
+      status: "unsafe",
+      message: "填入后内容校验不一致，请核对微信输入框；未发送，已保留复制。",
+      diagnostic: "\(baseDiag),geo=1,paste=ok,readback=OCR:other")
+  case .empty:
+    let afterImage = await captureTarget(target)
+    let changed = afterImage.flatMap {
+      regionSignature($0, geo.rect, target.frame.size)
+    }.map { changedFraction(baseline, $0) }
+    if let changed, changed > 0.003 {
+      return FillResult(
+        status: "unsafe",
+        message: "已尝试填入，但无法校验输入内容，请核对微信输入框；未发送，已保留复制。",
+        diagnostic: "\(baseDiag),geo=1,paste=changed,readback=OCR:empty,pt=\(pointDiag)")
+    }
+    return await typeGeometrically(
+      running, text, target, geo, baseline: baseline,
+      diagnostic: "\(baseDiag),geo=1,paste=noChange,pt=\(pointDiag)")
+  case nil:
+    return FillResult(
+      status: "unsafe", message: "无法读取输入框内容，未继续输入；已保留复制。",
+      diagnostic: "\(baseDiag),geo=1,paste=unknown,\(readback.1)")
+  }
+}
+
+private func typeGeometrically(
+  _ running: NSRunningApplication, _ text: String, _ target: Target,
+  _ geo: GeometricInput, baseline: [UInt8], diagnostic: String
+) async -> FillResult {
+  guard canDirectType(text) else {
+    return FillResult(
+      status: "unsafe",
+      message: "粘贴未生效；内容含换行或特殊控制字符，未直接输入；已保留复制，请手动粘贴。",
+      diagnostic: "\(diagnostic),type=controlChars")
+  }
+  guard
+    let source = CGEventSource(stateID: .combinedSessionState)
+  else {
+    return FillResult(
+      status: "unsafe", message: "无法创建输入事件；已保留复制，请手动粘贴。",
+      diagnostic: "\(diagnostic),type=noEventSource")
+  }
+  if let pre = await ocrRegion(target, geo.rect).0, case .content = pre {
+    return FillResult(
+      status: "unsafe", message: "输入区域已出现内容，未继续输入；请核对微信输入框；已保留复制。",
+      diagnostic: "\(diagnostic),type=preOccupied")
+  }
+  for character in text {
+    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == running.processIdentifier,
+      WeChatWindow.current()?.id == target.id
+    else {
+      return FillResult(
+        status: "unsafe",
+        message: "输入过程中窗口或焦点发生变化，已立即停止；请核对输入框；未发送，已保留复制。",
+        diagnostic: "\(diagnostic),type=abortedFocusChanged")
+    }
+    guard postUnicodeChar(character, source: source, pid: running.processIdentifier) else {
+      return FillResult(
+        status: "unsafe", message: "直接输入事件发送失败；未发送，已保留复制，请手动粘贴。",
+        diagnostic: "\(diagnostic),type=postFailed")
+    }
+    try? await Task.sleep(nanoseconds: 10_000_000)
+  }
+  try? await Task.sleep(nanoseconds: 300_000_000)
+  let readback = await ocrRegion(target, geo.rect)
+  switch readback.0 {
+  case .content(let seen) where fillOCRMatches(seen, text):
+    return FillResult(
+      status: "filled", message: "已填入微信输入框，请核对后由您本人发送。",
+      diagnostic: "\(diagnostic),type=unicode,readback=OCR:match")
+  case .empty:
+    return FillResult(
+      status: "unsafe",
+      message: "已尝试直接输入，但无法确认内容已写入，请核对输入框；未发送，已保留复制。",
+      diagnostic: "\(diagnostic),type=unicode,readback=OCR:empty")
+  case .content, nil:
+    return FillResult(
+      status: "unsafe",
+      message: "直接输入后内容校验不一致，请核对微信输入框；未发送，已保留复制。",
+      diagnostic: "\(diagnostic),type=unicode,readback=OCR:other")
+  }
+}
+
+private func performFill(
+  _ running: NSRunningApplication, _ text: String, _ target: Target
+) async -> FillResult {
+  guard let front = NSWorkspace.shared.frontmostApplication,
+    front.processIdentifier == running.processIdentifier
+  else {
+    return FillResult(
+      status: "unsafe", message: "未能切换到微信窗口，未填入；已保留复制。",
+      diagnostic: "front=notWeChat")
+  }
+  guard let liveTarget = WeChatWindow.current(), liveTarget.id == target.id else {
+    return FillResult(
+      status: "unsafe", message: "微信窗口已切换或被弹窗遮挡，未填入；已保留复制。",
+      diagnostic: "window=changed")
+  }
+  let app = AXUIElementCreateApplication(running.processIdentifier)
+  _ = AXUIElementSetMessagingTimeout(app, 0.25)
+  let located = locateWindow(app, target)
+  guard let window = located.window, let windowAX = axFrame(window) else {
+    return FillResult(
+      status: "unsafe",
+      message: "无法确认微信当前窗口，未填入；已保留复制。可点击微信窗口后重试。",
+      diagnostic: "window=none,\(located.diagnostic)")
+  }
+  let focus = axFetch(app, kAXFocusedUIElementAttribute)
+  let focused = focus.code == .success ? axElement(focus.value) : nil
+  let focusDiag =
+    focus.code == .success
+    ? (axText(focused ?? window, kAXRoleAttribute) ?? "unknown") : axErrorName(focus.code)
+
+  var field: AXUIElement?
+  var placeheld = ""
+  var candidateDiag = "候选=0"
+  if let focused, axParentWindow(focused).map({ CFEqual($0, window) }) ?? false,
+    let frame = axFrame(focused), isPlausibleInputFrame(frame, windowAX)
+  {
+    let role = axText(focused, kAXRoleAttribute) ?? ""
+    let subrole = axText(focused, kAXSubroleAttribute) ?? ""
+    let placeholder = axText(focused, kAXPlaceholderValueAttribute) ?? ""
+    let title = axText(focused, kAXTitleAttribute) ?? ""
+    if (role == "AXTextArea" || role == "AXTextField"),
+      !isSearchLike(subrole, placeholder, title)
+    {
+      field = focused
+      placeheld = placeholder
+      candidateDiag = "焦点输入框=\(role) \(Int(frame.width))x\(Int(frame.height))"
+    }
+  }
+  if field == nil {
+    let candidates = collectInputs(root: window, windowFrame: windowAX, focused: focused)
+    candidateDiag = "候选=\(candidates.count)"
+    if let best = candidates.first {
+      field = best.element
+      placeheld = axText(best.element, kAXPlaceholderValueAttribute) ?? ""
+      candidateDiag += ":\(best.role) \(Int(best.frame.width))x\(Int(best.frame.height))"
+    }
+  }
+  guard let field, let fieldFrame = axFrame(field) else {
+    return await performGeometricFill(
+      running, text, target, windowAX,
+      baseDiag: "\(located.diagnostic),focus=\(focusDiag),\(candidateDiag)")
+  }
+  if let parent = axParentWindow(field), !CFEqual(parent, window) {
+    return FillResult(
+      status: "unsafe", message: "无法确认输入框属于当前微信窗口，未填入；已保留复制。",
+      diagnostic: "\(located.diagnostic),focus=\(focusDiag),field=otherWindow")
+  }
+
+  var emptyConfirmed = false
+  var valueDiag = ""
+  let before = axFetch(field, kAXValueAttribute)
+  if before.code == .success, let existing = before.value as? String {
+    if !existing.isEmpty {
+      return FillResult(
+        status: "occupied", message: "微信输入框已有内容，未覆盖；已保留复制。",
+        diagnostic: "\(candidateDiag),AXValue=other")
+    }
+    emptyConfirmed = true
+    valueDiag = "AXValue=empty"
+  } else if before.code == .success {
+    return FillResult(
+      status: "unsafe", message: "无法确认输入框是否为空，未写入；已保留复制。",
+      diagnostic: "\(candidateDiag),AXValue=nonString")
+  } else if before.code.rawValue == -25205 || before.code.rawValue == -25212 {
+    valueDiag = "AXValue=\(axErrorName(before.code))"
+  } else {
+    return FillResult(
+      status: "unsafe", message: "无法读取输入框状态，未写入；已保留复制。",
+      diagnostic: "\(candidateDiag),AXValue=\(axErrorName(before.code))")
+  }
+
+  _ = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+  guard clickAt(CGPoint(x: fieldFrame.midX, y: fieldFrame.midY), pid: running.processIdentifier) else {
+    return FillResult(
+      status: "unsafe", message: "未能点击微信输入框，未填入；已保留复制。",
+      diagnostic: "\(candidateDiag),click=failed")
+  }
+  try? await Task.sleep(nanoseconds: 180_000_000)
+  guard NSWorkspace.shared.frontmostApplication?.processIdentifier == running.processIdentifier,
+    WeChatWindow.current()?.id == target.id
+  else {
+    return FillResult(
+      status: "unsafe", message: "点击后微信失去前台或窗口已切换，未填入；已保留复制。",
+      diagnostic: "\(candidateDiag),focusAfter=frontChanged")
+  }
+  guard currentInput(app, field, fieldFrame) != nil else {
+    let after = axFetch(app, kAXFocusedUIElementAttribute)
+    return FillResult(
+      status: "unsafe",
+      message: "点击后未能确认聊天输入框已获得焦点，未填入；已保留复制。请手动点击输入框后重试。",
+      diagnostic:
+        "\(candidateDiag),focusAfter=\(after.code == .success ? (axElement(after.value).flatMap { axText($0, kAXRoleAttribute) } ?? "nil") : axErrorName(after.code))")
+  }
+
+  if !emptyConfirmed {
+    let ocr = await ocrInput(target, windowAX, fieldFrame, placeheld)
+    switch ocr.classification {
+    case .empty:
+      emptyConfirmed = true
+      valueDiag += ",\(ocr.diagnostic)"
+    case .content:
+      return FillResult(
+        status: "occupied", message: "微信输入框已有内容，未覆盖；已保留复制。",
+        diagnostic: "\(candidateDiag),\(valueDiag),\(ocr.diagnostic)")
+    case nil:
+      return FillResult(
+        status: "unsafe", message: "无法确认输入框是否为空，未写入；已保留复制。",
+        diagnostic: "\(candidateDiag),\(valueDiag),\(ocr.diagnostic)")
+    }
+  }
+  guard emptyConfirmed else {
+    return FillResult(
+      status: "unsafe", message: "无法确认输入框是否为空，未写入；已保留复制。",
+      diagnostic: "\(candidateDiag),\(valueDiag)")
+  }
+
+  // Re-check immediately before paste to catch any typing done while we checked.
+  let recheck = axFetch(field, kAXValueAttribute)
+  if recheck.code == .success, let now = recheck.value as? String, !now.isEmpty {
+    return FillResult(
+      status: "occupied", message: "微信输入框已有内容，未覆盖；已保留复制。",
+      diagnostic: "\(candidateDiag),prePaste=occupied")
+  }
+  guard NSWorkspace.shared.frontmostApplication?.processIdentifier == running.processIdentifier,
+    WeChatWindow.current()?.id == target.id,
+    currentInput(app, field, fieldFrame) != nil
+  else {
+    return FillResult(
+      status: "unsafe", message: "填入前焦点或窗口发生变化，未填入；已保留复制。",
+      diagnostic: "\(candidateDiag),prePaste=focusChanged")
+  }
+  guard postPaste(text, pid: running.processIdentifier) else {
+    return FillResult(
+      status: "unsafe", message: "未能向微信输入框发送粘贴，未填入；已保留复制。",
+      diagnostic: "\(candidateDiag),paste=postFailed")
+  }
+  try? await Task.sleep(nanoseconds: 350_000_000)
+  var verified = await verifyInput(
+    target, windowAX, field, fieldFrame, placeheld, text)
+  if case .empty = verified.0 {
+    // A slow renderer may accept paste slightly later; wait once before fallback.
+    try? await Task.sleep(nanoseconds: 180_000_000)
+    verified = await verifyInput(
+      target, windowAX, field, fieldFrame, placeheld, text)
+  }
+  let baseDiag = "\(located.diagnostic),focus=\(focusDiag),\(candidateDiag),\(valueDiag)"
+  switch verified.0 {
+  case .matched:
+    return FillResult(
+      status: "filled", message: "已填入微信输入框，请核对后由您本人发送。",
+      diagnostic: "\(baseDiag),paste=ok,readback=\(verified.1)")
+  case .mismatch:
+    return FillResult(
+      status: "unsafe",
+      message: "填入后内容校验不一致，请核对微信输入框；未发送，已保留复制。",
+      diagnostic: "\(baseDiag),paste=ok,readback=\(verified.1)")
+  case .unknown:
+    return FillResult(
+      status: "unsafe",
+      message: "已尝试填入，但无法校验输入内容，请核对微信输入框；未发送，已保留复制。",
+      diagnostic: "\(baseDiag),paste=ok,readback=\(verified.1)")
+  case .empty:
+    guard
+      NSWorkspace.shared.frontmostApplication?.processIdentifier == running.processIdentifier,
+      WeChatWindow.current()?.id == target.id,
+      currentInput(app, field, fieldFrame) != nil
+    else {
+      return FillResult(
+        status: "unsafe", message: "粘贴未生效且焦点或窗口已变化，未继续输入；已保留复制。",
+        diagnostic: "\(baseDiag),paste=empty,focusChanged")
+    }
+    let typed = await typeDirectly(
+      running, target, app, field, fieldFrame, windowAX, placeheld, text)
+    return FillResult(
+      status: typed.status, message: typed.message,
+      diagnostic: "\(baseDiag),paste=empty,\(typed.diagnostic)")
+  }
+}
+
+/// Confirms a fresh frame still shows the expected customer, activates WeChat,
+/// finds and clicks the chat input, fills only when empty, verifies the result,
+/// and never presses Return or sends.
 @_cdecl("sidecar_fill")
 public func sidecarFill(
   _ expectedPtr: UnsafePointer<CChar>, _ textPtr: UnsafePointer<CChar>,
@@ -621,7 +1416,7 @@ public func sidecarFill(
   let expected = normalizedTitle(String(cString: expectedPtr))
   let text = String(cString: textPtr)
   if expected.isEmpty || text.isEmpty {
-    fillCallback("unsafe", "内容或客户为空，已保留复制。", callback)
+    fillCallback("unsafe", "内容或客户为空，已保留复制。", "input=empty", callback)
     return
   }
   let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
@@ -629,7 +1424,7 @@ public func sidecarFill(
     fillCallback(
       "denied",
       "请在系统设置 → 隐私与安全性 → 辅助功能 中允许会话助手（授权后需重新打开应用）；已保留复制，可手动粘贴。",
-      callback)
+      "permission=denied", callback)
     return
   }
   guard
@@ -637,21 +1432,45 @@ public func sidecarFill(
       withBundleIdentifier: WeChatWindow.bundle
     ).first(where: { !$0.isHidden })
   else {
-    fillCallback("unsafe", "未找到微信窗口，已保留复制。", callback)
+    fillCallback("unsafe", "未找到微信窗口，已保留复制。", "wechat=notRunning", callback)
     return
   }
-  freshCustomerTitle { liveTitle in
-    guard let liveTitle else {
-      fillCallback("unsafe", "无法确认微信当前会话（请确认微信窗口未最小化），未填入；已保留复制。", callback)
+  Task { @MainActor in
+    guard let liveTitle = await capTitle() else {
+      fillCallback(
+        "unsafe", "无法确认微信当前会话（请确认微信窗口未最小化），未填入；已保留复制。",
+        "title=unreadable", callback)
       return
     }
     guard !liveTitle.isEmpty, liveTitle == expected else {
-      fillCallback("mismatch", "微信当前会话已切换或无法确认是待填入客户，未填入；已保留复制。", callback)
+      fillCallback(
+        "mismatch", "微信当前会话已切换或无法确认是待填入客户，未填入；已保留复制。",
+        "title=mismatch", callback)
       return
     }
-    _ = running.activate(options: [.activateIgnoringOtherApps])
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-      performFill(running, text, callback)
+    guard let target = WeChatWindow.current() else {
+      fillCallback("unsafe", "未找到可见微信窗口，未填入；已保留复制。", "window=none", callback)
+      return
     }
+    _ = running.activate(options: [.activateAllWindows])
+    guard await waitFrontmost(running) else {
+      fillCallback(
+        "unsafe", "未能将微信切到前台，未填入；已保留复制。请先手动点击微信窗口后重试。",
+        "front=timeout", callback)
+      return
+    }
+    guard let afterTarget = WeChatWindow.current(), afterTarget.id == target.id else {
+      fillCallback(
+        "unsafe", "激活微信后窗口已切换，未填入；已保留复制。", "window=changed", callback)
+      return
+    }
+    guard let titleAfter = await capTitle(), titleAfter == expected else {
+      fillCallback(
+        "mismatch", "微信当前会话已切换或无法确认是待填入客户，未填入；已保留复制。",
+        "title=changedAfterActivate", callback)
+      return
+    }
+    let result = await performFill(running, text, target)
+    fillCallback(result.status, result.message, result.diagnostic, callback)
   }
 }
