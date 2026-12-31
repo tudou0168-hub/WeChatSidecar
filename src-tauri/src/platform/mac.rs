@@ -17,6 +17,11 @@ extern "C" {
         text: *const c_char,
         sink: extern "C" fn(*const c_char),
     );
+    fn sidecar_send(
+        expected: *const c_char,
+        text: *const c_char,
+        sink: extern "C" fn(*const c_char),
+    );
 }
 extern "C" fn sink(ptr: *const c_char) {
     if !ptr.is_null() {
@@ -27,16 +32,23 @@ extern "C" fn sink(ptr: *const c_char) {
     }
 }
 static FILL_TX: Mutex<Option<Sender<String>>> = Mutex::new(None);
-extern "C" fn fill_sink(ptr: *const c_char) {
+static SEND_TX: Mutex<Option<Sender<String>>> = Mutex::new(None);
+fn deliver(tx_slot: &Mutex<Option<Sender<String>>>, ptr: *const c_char) {
     if ptr.is_null() {
         return;
     }
     let text = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
-    if let Ok(mut guard) = FILL_TX.lock() {
+    if let Ok(mut guard) = tx_slot.lock() {
         if let Some(tx) = guard.take() {
             let _ = tx.send(text);
         }
     }
+}
+extern "C" fn fill_sink(ptr: *const c_char) {
+    deliver(&FILL_TX, ptr);
+}
+extern "C" fn send_sink(ptr: *const c_char) {
+    deliver(&SEND_TX, ptr);
 }
 impl WindowReader for Desktop {
     fn control(window: WebviewWindow, op: i32, a: i32, b: i32) -> Result<(), String> {
@@ -64,5 +76,21 @@ impl WindowReader for Desktop {
             .recv_timeout(Duration::from_secs(30))
             .map_err(|_| "填入超时，请手动粘贴（已复制）。".to_string())?;
         serde_json::from_str::<FillOutcome>(&raw).map_err(|_| "填入结果无法解析，请手动粘贴。".into())
+    }
+    fn send(app: &AppHandle, expected: &str, text: &str) -> Result<FillOutcome, String> {
+        let expected_c = CString::new(expected).map_err(|_| "客户名称无效".to_string())?;
+        let text_c = CString::new(text).map_err(|_| "回复内容包含无效字符".to_string())?;
+        let (tx, rx) = channel::<String>();
+        if let Ok(mut guard) = SEND_TX.lock() {
+            *guard = Some(tx);
+        }
+        app.run_on_main_thread(move || unsafe {
+            sidecar_send(expected_c.as_ptr(), text_c.as_ptr(), send_sink)
+        })
+        .map_err(|e| e.to_string())?;
+        let raw = rx
+            .recv_timeout(Duration::from_secs(15))
+            .map_err(|_| "发送结果未知，请立即核对微信。".to_string())?;
+        serde_json::from_str::<FillOutcome>(&raw).map_err(|_| "发送结果无法解析，请立即核对微信。".into())
     }
 }

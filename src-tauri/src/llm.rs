@@ -4,7 +4,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ChatMessage {
@@ -598,6 +598,261 @@ pub fn analyze(
     ))
 }
 
+fn hermes_bin() -> String {
+    if let Ok(v) = std::env::var("SIDECAR_HERMES_BIN") {
+        if !v.trim().is_empty() {
+            return v;
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let candidates = [
+        format!("{home}/.local/bin/hermes"),
+        "/opt/homebrew/bin/hermes".into(),
+        "/usr/local/bin/hermes".into(),
+    ];
+    for p in candidates {
+        if std::path::Path::new(&p).is_file() {
+            return p;
+        }
+    }
+    "hermes".into()
+}
+
+fn private_temp_file(name: &str) -> Result<(String, std::fs::File), String> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!(
+        "sidecar-hermes-{}-{}-{name}",
+        std::process::id(),
+        nanos
+    ));
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| format!("无法创建 Hermes 临时文件：{e}"))?;
+    Ok((path.to_string_lossy().into_owned(), file))
+}
+
+fn parse_hermes_stream(stdout: &str) -> Result<String, String> {
+    let mut result: Option<serde_json::Value> = None;
+    let mut last_text = String::new();
+    let mut error_text = String::new();
+    for line in stdout.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        match v.get("type").and_then(|t| t.as_str()) {
+            Some("result") => result = Some(v),
+            Some("text") => {
+                if let Some(t) = v.get("text").and_then(|t| t.as_str()) {
+                    last_text = t.to_string();
+                }
+            }
+            Some("error") => {
+                if let Some(m) = v
+                    .get("message")
+                    .or_else(|| v.get("error"))
+                    .and_then(|x| x.as_str())
+                {
+                    error_text = m.chars().take(200).collect();
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(r) = result {
+        let exit_ok = r
+            .get("exit_code")
+            .and_then(|e| e.as_i64())
+            .map(|e| e == 0)
+            .unwrap_or(true);
+        if !exit_ok {
+            let detail = r
+                .get("text")
+                .and_then(|t| t.as_str())
+                .filter(|t| !t.trim().is_empty())
+                .map(|t| t.chars().take(160).collect::<String>())
+                .unwrap_or(error_text);
+            return Err(if detail.is_empty() {
+                "Hermes 执行失败".into()
+            } else {
+                format!("Hermes 执行失败：{detail}")
+            });
+        }
+        if let Some(text) = r.get("text").and_then(|t| t.as_str()).map(str::trim) {
+            if !text.is_empty() {
+                return Ok(text.to_string());
+            }
+        }
+        return Err("Hermes 没有返回回复内容".into());
+    }
+    if !last_text.trim().is_empty() {
+        return Ok(last_text.trim().to_string());
+    }
+    if !error_text.is_empty() {
+        return Err(format!("Hermes 执行失败：{error_text}"));
+    }
+    Err("Hermes 响应格式不正确（缺少 result）".into())
+}
+
+/// Run the local Hermes Agent CLI with the selected skill preloaded and all tools disabled.
+/// Chat text is placed in a private query file, never in shell arguments.
+pub fn call_hermes(skill: &str, prompt: &str, timeout_secs: u64) -> Result<String, String> {
+    let skill = skill.trim();
+    if skill.is_empty()
+        || skill.len() > 80
+        || !skill
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err("Hermes 技能名称不合法".into());
+    }
+    let (prompt_path, mut prompt_file) =
+        private_temp_file("prompt.txt").map_err(|e| e)?;
+    prompt_file
+        .write_all(prompt.as_bytes())
+        .map_err(|e| format!("无法写入 Hermes 临时请求：{e}"))?;
+    drop(prompt_file);
+    let (out_path, out_file) = private_temp_file("out.jsonl")?;
+    let (err_path, err_file) = private_temp_file("err.txt")?;
+    let spawn = Command::new(hermes_bin())
+        .args([
+            "chat",
+            "--query-file",
+            &prompt_path,
+            "--oneshot",
+            "-Q",
+            "--source",
+            "tool",
+            "--format",
+            "stream-json",
+            "--ignore-rules",
+            "--toolsets",
+            "",
+            "--skills",
+            skill,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::from(err_file))
+        .env("NO_COLOR", "1")
+        .spawn();
+    let mut child = match spawn {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = fs::remove_file(&prompt_path);
+            let _ = fs::remove_file(&out_path);
+            let _ = fs::remove_file(&err_path);
+            return Err(format!(
+                "无法启动 Hermes Agent（请确认已安装 hermes 命令）：{e}"
+            ));
+        }
+    };
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if start.elapsed() > Duration::from_secs(timeout_secs) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = fs::remove_file(&prompt_path);
+                    let _ = fs::remove_file(&out_path);
+                    let _ = fs::remove_file(&err_path);
+                    return Err("Hermes Agent 响应超时，请稍后重试".into());
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_file(&prompt_path);
+                let _ = fs::remove_file(&out_path);
+                let _ = fs::remove_file(&err_path);
+                return Err(format!("Hermes Agent 运行失败：{e}"));
+            }
+        }
+    };
+    let stdout = fs::read_to_string(&out_path).unwrap_or_default();
+    let stderr = fs::read_to_string(&err_path).unwrap_or_default();
+    let _ = fs::remove_file(&prompt_path);
+    let _ = fs::remove_file(&out_path);
+    let _ = fs::remove_file(&err_path);
+    let parsed = parse_hermes_stream(&stdout);
+    if !status.success() {
+        let detail = stderr.trim().chars().take(200).collect::<String>();
+        if parsed.is_err() {
+            return Err(if detail.is_empty() {
+                format!("Hermes Agent 退出失败（{}）", status)
+            } else {
+                format!("Hermes Agent 退出失败：{detail}")
+            });
+        }
+    }
+    parsed.or_else(|e| {
+        if !stderr.trim().is_empty() {
+            Err(format!("{e}：{}", stderr.trim().chars().take(160).collect::<String>()))
+        } else {
+            Err(e)
+        }
+    })
+}
+
+pub fn analyze_hermes(
+    settings: &Settings,
+    customer: &str,
+    messages: &[ChatMessage],
+    instruction: &str,
+    memory: &[String],
+    style: &[String],
+) -> Result<Analysis, String> {
+    settings.validate()?;
+    if messages.is_empty() {
+        return Err("当前没有可分析的对话文字".into());
+    }
+    let user = build_user_prompt(customer, messages, instruction, memory, style)
+        .trim()
+        .to_string();
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        let prompt = if attempt == 0 {
+            format!("{SYSTEM_PROMPT}\n\n{user}")
+        } else {
+            format!(
+                "{SYSTEM_PROMPT}\n\n{user}\n\n上一次输出不是合法完整的 JSON（{last_err}）。请严格只输出一个 JSON 对象：键的顺序依次为 needs、emotion、budget、missing、risk、replies；risk 的值后面必须是英文逗号再接 \"replies\"，不要提前闭合对象；字符串内不要使用未转义英文双引号或换行；不要 Markdown 代码块。"
+            )
+        };
+        let content = call_hermes(&settings.hermes_skill, &prompt, 90)?;
+        match parse_analysis(&content) {
+            Ok(a) => return Ok(a),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(format!(
+        "Hermes 返回的 JSON 不完整或格式有误（已自动重试 1 次）：{last_err}"
+    ))
+}
+
+pub fn test_hermes(skill: &str) -> Result<String, String> {
+    let text = call_hermes(skill, "这是一个连接测试，请只回复 OK。", 45)?;
+    let clean = text.trim();
+    if clean.is_empty() {
+        return Err("Hermes 有响应但内容为空".into());
+    }
+    Ok(format!(
+        "连接成功：Hermes Agent 可用（{}）",
+        clean.chars().take(40).collect::<String>()
+    ))
+}
+
 pub fn test_connection(settings: &Settings, key: &str) -> Result<String, String> {
     settings.validate()?;
     // Reasoning models may spend tokens on reasoning_content before final content.
@@ -790,4 +1045,100 @@ mod tests {
         assert!(msg.contains("连接成功"));
         let _ = handle.join();
     }
+    #[test]
+    fn hermes_cli_uses_skill_disables_tools_and_retries_bad_json() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "sidecar-hermes-test-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("mock-hermes.sh");
+        let ok_json = r#"{"needs":["售后"],"emotion":{"label":"担心","evidence":"保修多久"},"budget":{"clue":"","evidence":""},"missing":[],"risk":"","replies":{"recommend":{"text":"推荐","basis":""},"empathize":{"text":"共情","basis":""},"advance":{"text":"推进","basis":""}}}"#;
+        let script_body = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$@" > "$SIDECAR_HERMES_ARGS_FILE"
+q=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--query-file" ]; then q="$a"; fi
+  prev="$a"
+done
+if [ -n "$q" ]; then cp "$q" "$SIDECAR_HERMES_QUERY_FILE"; fi
+if [ "$SIDECAR_HERMES_FAIL" = "1" ]; then
+  echo "mock failure" >&2
+  exit 3
+fi
+if [ -f "$SIDECAR_HERMES_COUNT" ]; then
+  cat <<'JSON'
+{{"type":"result","exit_code":0,"text":{}}}
+JSON
+else
+  : > "$SIDECAR_HERMES_COUNT"
+  cat <<'JSON'
+{{"type":"result","exit_code":0,"text":"这不是JSON"}}
+JSON
+fi
+"#,
+            serde_json::to_string(ok_json).unwrap()
+        );
+        fs::write(&script, script_body).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let args_file = dir.join("args.txt");
+        let query_file = dir.join("query.txt");
+        let count_file = dir.join("count");
+        std::env::set_var("SIDECAR_HERMES_BIN", &script);
+        std::env::set_var("SIDECAR_HERMES_ARGS_FILE", &args_file);
+        std::env::set_var("SIDECAR_HERMES_QUERY_FILE", &query_file);
+        std::env::set_var("SIDECAR_HERMES_COUNT", &count_file);
+        std::env::set_var("SIDECAR_HERMES_FAIL", "0");
+        let mut s = Settings::default();
+        s.hermes_enabled = true;
+        s.enabled = true;
+        let a = analyze_hermes(
+            &s,
+            "客户",
+            &[ChatMessage { side: "peer".into(), text: "保修多久".into() }],
+            "",
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(a.replies.advance.text, "推进");
+        let args = fs::read_to_string(&args_file).unwrap();
+        for expected in [
+            "chat", "--query-file", "--oneshot", "-Q", "--source", "tool", "--format",
+            "stream-json", "--ignore-rules", "--toolsets", "--skills", "wechat-sales-reply",
+        ] {
+            assert!(args.lines().any(|l| l == expected), "missing arg {expected}: {args}");
+        }
+        let lines: Vec<&str> = args.lines().collect();
+        let t = lines.iter().position(|l| *l == "--toolsets").unwrap();
+        assert_eq!(lines[t + 1], "");
+        let query = fs::read_to_string(&query_file).unwrap();
+        assert!(query.contains("安全规则"));
+        assert!(query.contains("保修多久"));
+        assert!(query.contains("上一次输出不是合法完整的 JSON"));
+        assert_eq!(fs::read_to_string(&count_file).unwrap(), "");
+
+        std::env::set_var("SIDECAR_HERMES_FAIL", "1");
+        let err = analyze_hermes(
+            &s,
+            "客户",
+            &[ChatMessage { side: "peer".into(), text: "x".into() }],
+            "",
+            &[],
+            &[],
+        )
+        .unwrap_err();
+        assert!(err.contains("Hermes Agent 退出失败"));
+        let _ = fs::remove_dir_all(&dir);
+        std::env::remove_var("SIDECAR_HERMES_BIN");
+        std::env::remove_var("SIDECAR_HERMES_ARGS_FILE");
+        std::env::remove_var("SIDECAR_HERMES_QUERY_FILE");
+        std::env::remove_var("SIDECAR_HERMES_COUNT");
+        std::env::remove_var("SIDECAR_HERMES_FAIL");
+    }
+
 }

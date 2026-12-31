@@ -36,6 +36,7 @@ import {
   fillOutcomeMessage,
   frameCustomerKey,
   isCacheStale,
+  shouldAutoGenerate,
   updateReply,
   type Analysis,
   type AnalysisCacheEntry,
@@ -438,28 +439,28 @@ function App() {
               </div>
             </>
           )}
-          {tab === "assistant" &&
-            (customerLocked(frame) ? (
-              <AssistantPanel
-                key={contextKey}
-                frame={frame}
-                settings={settings}
-                onOpenModel={() => {
-                  setShowModel(true);
-                  setPrefs(false);
-                }}
-                onOpenAccessibility={() => run(8)}
-              />
-            ) : (
-              <section className="panel">
-                <div className="notice">
-                  当前客户身份未确认，已清空旧结果，不会混用上一位客户的历史。
-                </div>
-                <p className="hint">
-                  请确认聊天标题清晰并重新识别（可点右上角调整识别区域）后再分析。
-                </p>
-              </section>
-            ))}
+          {customerLocked(frame) ? (
+            <AssistantPanel
+              key={contextKey}
+              visible={tab === "assistant"}
+              frame={frame}
+              settings={settings}
+              onOpenModel={() => {
+                setShowModel(true);
+                setPrefs(false);
+              }}
+              onOpenAccessibility={() => run(8)}
+            />
+          ) : tab === "assistant" ? (
+            <section className="panel">
+              <div className="notice">
+                当前客户身份未确认，已清空旧结果，不会混用上一位客户的历史。
+              </div>
+              <p className="hint">
+                请确认聊天标题清晰并重新识别（可点右上角调整识别区域）后再分析。
+              </p>
+            </section>
+          ) : null}
           {tab === "memory" && (
             <MemoryPanel customer={title} onOpenModel={() => setShowModel(true)} />
           )}
@@ -500,7 +501,7 @@ function App() {
         ) : (
           <>
             <ShieldCheck size={15} />
-            本地识别 · 仅启用模型时发送脱敏上下文 · 不代发
+            本地识别 · 仅启用模型时发送脱敏上下文 · 填入/发送均由我确认
           </>
         )}
       </footer>
@@ -519,6 +520,9 @@ function ModelSettings({
   const [model, setModel] = useState(settings.model);
   const [enabled, setEnabled] = useState(settings.enabled);
   const [styleLearning, setStyleLearning] = useState(settings.style_learning);
+  const [hermesEnabled, setHermesEnabled] = useState(settings.hermes_enabled);
+  const [hermesSkill, setHermesSkill] = useState(settings.hermes_skill || "wechat-sales-reply");
+  const [autoGenerate, setAutoGenerate] = useState(settings.auto_generate);
   const [apiKey, setApiKey] = useState("");
   const [hasKey, setHasKey] = useState(settings.has_key);
   const [busy, setBusy] = useState(false);
@@ -530,6 +534,9 @@ function ModelSettings({
     model: model.trim(),
     enabled,
     styleLearning,
+    hermesEnabled,
+    hermesSkill: hermesSkill.trim(),
+    autoGenerate: enabled && autoGenerate,
     apiKey: apiKey.trim() || null,
     clearKey: false,
     ...extra,
@@ -594,37 +601,70 @@ function ModelSettings({
     <section className="prefs scroll">
       <h2>模型设置</h2>
       <p>
-        使用云端 OpenAI 兼容的 Chat Completions 接口，或本机 Hermes Agent 代理；不连接本地 LM Studio。密钥存入系统凭据库，不写入设置文件，也不显示在界面上。
+        可使用本机 Hermes Agent（调用技能、禁用工具），或云端 OpenAI 兼容 Chat Completions 接口。云端密钥存入系统凭据库，不写入设置文件，也不显示在界面上。
       </p>
-      <label>服务地址（Base URL）</label>
-      <input
-        value={endpoint}
-        placeholder="https://api.example.com/v1"
-        onChange={(e) => setEndpoint(e.target.value)}
-      />
-      <div className="group">
-        {presets.map(([name, url]) => (
-          <button key={name} onClick={() => setEndpoint(url)}>
-            {name}
-          </button>
-        ))}
-      </div>
-      <label>模型名称</label>
-      <input
-        value={model}
-        placeholder="例如 gpt-4o-mini / deepseek-chat"
-        onChange={(e) => setModel(e.target.value)}
-      />
-      <label>
-        API Key <b>{hasKey ? "已保存" : "未保存"}</b>
+      <label className="check">
+        <input
+          type="checkbox"
+          checked={hermesEnabled}
+          onChange={(e) => {
+            const on = e.target.checked;
+            setHermesEnabled(on);
+            if (on) {
+              setEnabled(true);
+              setAutoGenerate(true);
+            }
+          }}
+        />
+        <span>
+          使用本机 Hermes Agent 生成（通过 CLI 调用指定技能；不启用工具，不读取微信数据库）
+        </span>
       </label>
-      <input
-        type="password"
-        autoComplete="off"
-        value={apiKey}
-        placeholder={hasKey ? "已存于系统凭据库；留空保持不变" : "输入密钥（本地服务可留空）"}
-        onChange={(e) => setApiKey(e.target.value)}
-      />
+      {hermesEnabled ? (
+        <>
+          <label>Hermes 技能名称</label>
+          <input
+            value={hermesSkill}
+            placeholder="wechat-sales-reply"
+            onChange={(e) => setHermesSkill(e.target.value)}
+          />
+          <p className="hint">
+            默认技能 <code>wechat-sales-reply</code> 随应用源码提供，需安装到本机 Hermes 技能目录。分析时会把当前对话、当前客户记忆与脱敏样例交给本机 Hermes Agent（其使用的模型由你的 Hermes 配置决定），不会直接请求上方云端接口。
+          </p>
+        </>
+      ) : (
+        <>
+          <label>服务地址（Base URL）</label>
+          <input
+            value={endpoint}
+            placeholder="https://api.example.com/v1"
+            onChange={(e) => setEndpoint(e.target.value)}
+          />
+          <div className="group">
+            {presets.map(([name, url]) => (
+              <button key={name} onClick={() => setEndpoint(url)}>
+                {name}
+              </button>
+            ))}
+          </div>
+          <label>模型名称</label>
+          <input
+            value={model}
+            placeholder="例如 gpt-4o-mini / deepseek-chat"
+            onChange={(e) => setModel(e.target.value)}
+          />
+          <label>
+            API Key <b>{hasKey ? "已保存" : "未保存"}</b>
+          </label>
+          <input
+            type="password"
+            autoComplete="off"
+            value={apiKey}
+            placeholder={hasKey ? "已存于系统凭据库；留空保持不变" : "输入密钥（本地服务可留空）"}
+            onChange={(e) => setApiKey(e.target.value)}
+          />
+        </>
+      )}
       <label className="check">
         <input
           type="checkbox"
@@ -632,7 +672,20 @@ function ModelSettings({
           onChange={(e) => setEnabled(e.target.checked)}
         />
         <span>
-          启用此模型（我同意在点击“分析”时，将当前对话和当前客户记忆脱敏后发送到上述地址）
+          {hermesEnabled
+            ? "启用 Hermes 分析（点击“分析”或开启下方自动生成时，调用本机 Hermes）"
+            : "启用此模型（点击“分析”时，将当前对话和当前客户记忆脱敏后发送到上述地址）"}
+        </span>
+      </label>
+      <label className="check">
+        <input
+          type="checkbox"
+          checked={enabled && autoGenerate}
+          disabled={!enabled}
+          onChange={(e) => setAutoGenerate(e.target.checked)}
+        />
+        <span>
+          新消息到达时自动生成并填入微信输入框（只填入推荐回复；不自动发送，仍需我点“确认发送”）
         </span>
       </label>
       <label className="check">
@@ -655,13 +708,13 @@ function ModelSettings({
           测试连接
         </button>
       </div>
-      {hasKey && (
+      {hasKey && !hermesEnabled && (
         <button className="secondary danger" disabled={busy} onClick={clearKey}>
           清除已保存的密钥
         </button>
       )}
       <p className="hint">
-        云端服务选择 OpenAI / DeepSeek 预设或填写其他兼容地址，并填入对应 API Key；只接入 Hermes Agent 时选择 Hermes 预设（本机代理默认 8645），填入 Hermes 的 proxy_token 作为 API Key。请按实际服务地址修改；未验证服务是否已启动。不勾选启用则不会发起任何模型请求。
+        云端模式选择 OpenAI / DeepSeek 预设或填写其他兼容地址，并填入对应 API Key；本机服务可留空密钥。Hermes 模式需要本机可用的 <code>hermes</code> 命令（或设置环境变量 <code>SIDECAR_HERMES_BIN</code>）。不勾选启用则不会发起任何模型请求。<b>“放进微信”后还需你本人点击“确认发送”，应用不会自动发送。</b>
       </p>
     </section>
   );
@@ -784,11 +837,13 @@ function ReplyCard({
 }
 
 function AssistantPanel({
+  visible,
   frame,
   settings,
   onOpenModel,
   onOpenAccessibility,
 }: {
+  visible: boolean;
   frame: Frame;
   settings: SettingsView | null;
   onOpenModel: () => void;
@@ -810,12 +865,27 @@ function AssistantPanel({
   const [copiedKind, setCopiedKind] = useState<ReplyKind | "">("");
   const [styleSaved, setStyleSaved] = useState<ReplyKind[]>([]);
   const [accessDenied, setAccessDenied] = useState(false);
+  const [filled, setFilled] = useState<{
+    customer: string;
+    kind: ReplyKind;
+    text: string;
+  } | null>(null);
+  const [sending, setSending] = useState(false);
   const seq = useRef(0);
   const alive = useRef(true);
+  const frameRef = useRef(frame);
+  frameRef.current = frame;
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
   const visibleLines = (r?.messages ?? [])
     .filter((m) => m.text.trim())
     .map(({ side, text }) => ({ side, text }));
   const stale = !!analysis && isCacheStale({ fingerprint: analyzedFingerprint }, visibleLines);
+  const currentFingerprint = conversationFingerprint(visibleLines);
+  const lastSide =
+    [...visibleLines].reverse().find((m) => m.text.trim())?.side ?? "";
+  const autoHandled = useRef(cached?.fingerprint ?? currentFingerprint);
+  const analyzeRef = useRef<(auto?: boolean) => Promise<void>>(async () => {});
   useEffect(
     () => () => {
       alive.current = false;
@@ -833,12 +903,75 @@ function AssistantPanel({
     });
   }, [analysis, instruction, memoryUsed, analyzedFingerprint, cacheKey]);
 
-  const analyze = async () => {
-    if (!canAnalyze(frame)) {
+  const copyText = async (text: string): Promise<boolean> => {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const tryFill = async (
+    kind: ReplyKind,
+    text: string,
+    fingerprint: string,
+    copiedOk: boolean,
+  ) => {
+    const currentFrame = frameRef.current;
+    const currentCustomer = (currentFrame.result?.title ?? "").trim();
+    const currentLines = (currentFrame.result?.messages ?? [])
+      .filter((m) => m.text.trim())
+      .map(({ side, text }) => ({ side, text }));
+    setAccessDenied(false);
+    setFillDiag("");
+    if (
+      !alive.current ||
+      !canFill(currentFrame, customer) ||
+      currentCustomer !== customer ||
+      isCacheStale({ fingerprint }, currentLines)
+    ) {
+      setFilled(null);
+      setMsg(
+        fillOutcomeMessage(
+          "stale",
+          isCacheStale({ fingerprint }, currentLines)
+            ? "当前对话已更新，请先重新生成再填入；"
+            : "客户或识别状态已变化，未填入；",
+          copiedOk,
+        ),
+      );
+      return;
+    }
+    try {
+      const outcome = await invoke<FillOutcome>("fill_reply", {
+        customer,
+        text,
+      });
+      if (!alive.current) return;
+      setMsg(fillOutcomeMessage(outcome.status, outcome.message, copiedOk));
+      setFillDiag(outcome.diagnostic ?? "");
+      if (outcome.status === "filled") {
+        setFilled({ customer, kind, text });
+      } else {
+        setFilled(null);
+      }
+      if (outcome.status === "denied") setAccessDenied(true);
+    } catch (e) {
+      if (!alive.current) return;
+      setFilled(null);
+      setMsg(fillOutcomeMessage("error", String(e), copiedOk));
+      if (String(e).includes("辅助功能")) setAccessDenied(true);
+    }
+  };
+
+  const analyze = async (auto = false) => {
+    const currentFrame = frameRef.current;
+    if (!canAnalyze(currentFrame)) {
       setError("当前对话还没有可分析的文字，或客户身份尚未确认。");
       return;
     }
-    if (!settings?.enabled) {
+    if (!settingsRef.current?.enabled) {
       setError("请先在模型设置中配置并启用模型。");
       return;
     }
@@ -848,7 +981,10 @@ function AssistantPanel({
     setMsg("");
     setFillDiag("");
     setStyleSaved([]);
-    const messages: Pick<Message, "side" | "text">[] = visibleLines;
+    setFilled(null);
+    const messages: Pick<Message, "side" | "text">[] = (currentFrame.result?.messages ?? [])
+      .filter((m) => m.text.trim())
+      .map(({ side, text }) => ({ side, text }));
     const requestFingerprint = conversationFingerprint(messages);
     try {
       const reply = await invoke<ChatReply>("analyze_chat", {
@@ -863,6 +999,23 @@ function AssistantPanel({
       setMemoryUsed(reply.memory_used);
       setAnalyzedFingerprint(requestFingerprint);
       setRestored(false);
+      if (auto && settingsRef.current?.auto_generate) {
+        const liveFrame = frameRef.current;
+        const liveLines = (liveFrame.result?.messages ?? [])
+          .filter((m) => m.text.trim())
+          .map(({ side, text }) => ({ side, text }));
+        if (
+          canFill(liveFrame, customer) &&
+          conversationFingerprint(liveLines) === requestFingerprint
+        ) {
+          const text = reply.analysis.replies.recommend.text.trim();
+          if (text) {
+            const copiedOk = await copyText(text);
+            if (!alive.current || mySeq !== seq.current) return;
+            await tryFill("recommend", text, requestFingerprint, copiedOk);
+          }
+        }
+      }
     } catch (e) {
       if (!alive.current || mySeq !== seq.current) return;
       setError(String(e));
@@ -870,14 +1023,15 @@ function AssistantPanel({
       if (alive.current && mySeq === seq.current) setAnalyzing(false);
     }
   };
+  analyzeRef.current = analyze;
 
   const copyKind = async (kind: ReplyKind) => {
     if (!analysis) return;
-    try {
-      await navigator.clipboard.writeText(analysis.replies[kind].text);
+    const ok = await copyText(analysis.replies[kind].text);
+    if (ok) {
       setCopiedKind(kind);
       setTimeout(() => setCopiedKind(""), 1300);
-    } catch {
+    } else {
       setMsg("复制失败，请选中文字后按 ⌘C。");
     }
   };
@@ -886,39 +1040,83 @@ function AssistantPanel({
     if (!analysis) return;
     const text = analysis.replies[kind].text.trim();
     if (!text) return;
-    setAccessDenied(false);
-    setFillDiag("");
-    let copiedOk = true;
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch {
-      copiedOk = false;
-    }
-    if (!canFill(frame, customer) || stale) {
-      setMsg(
-        fillOutcomeMessage(
-          "stale",
-          stale
-            ? "当前对话已更新，请先重新生成再填入；"
-            : "客户或识别状态已变化，未填入；",
-          copiedOk,
-        ),
-      );
+    const copiedOk = await copyText(text);
+    await tryFill(kind, text, analyzedFingerprint, copiedOk);
+  };
+
+  const confirmSend = async () => {
+    if (!filled || !analysis) return;
+    const currentFrame = frameRef.current;
+    if (!canFill(currentFrame, filled.customer) || stale) {
+      setMsg("客户或对话已变化，未发送；请重新生成并填入后再确认。");
       return;
     }
+    const text = filled.text.trim();
+    if (!text) return;
+    if (
+      !window.confirm(
+        `确认发送给「${filled.customer}」？\n\n${text}\n\n将把微信输入框中已核对的内容按回车发送。`,
+      )
+    ) {
+      return;
+    }
+    setSending(true);
+    setAccessDenied(false);
+    setFillDiag("");
     try {
-      const outcome = await invoke<FillOutcome>("fill_reply", {
-        customer,
+      const outcome = await invoke<FillOutcome>("send_reply", {
+        customer: filled.customer,
         text,
       });
-      setMsg(fillOutcomeMessage(outcome.status, outcome.message, copiedOk));
+      if (outcome.status === "sent" || outcome.status === "sent_unverified") {
+        setFilled(null);
+      }
+      setMsg(outcome.message);
       setFillDiag(outcome.diagnostic ?? "");
       if (outcome.status === "denied") setAccessDenied(true);
     } catch (e) {
-      setMsg(fillOutcomeMessage("error", String(e), copiedOk));
+      setMsg(String(e));
       if (String(e).includes("辅助功能")) setAccessDenied(true);
+    } finally {
+      setSending(false);
     }
   };
+
+  useEffect(() => {
+    if (!currentFingerprint) return;
+    if (!lastSide || lastSide !== "peer") {
+      if (autoHandled.current !== currentFingerprint) {
+        autoHandled.current = currentFingerprint;
+      }
+      return;
+    }
+    if (
+      !shouldAutoGenerate(
+        !!settings?.enabled,
+        !!settings?.auto_generate,
+        analyzing,
+        frameRef.current,
+        customer,
+        autoHandled.current,
+      )
+    ) {
+      return;
+    }
+    autoHandled.current = currentFingerprint;
+    const timer = window.setTimeout(() => {
+      void analyzeRef.current(true);
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [
+    currentFingerprint,
+    lastSide,
+    settings?.enabled,
+    settings?.auto_generate,
+    analyzing,
+    customer,
+    frame.status,
+    frame.result?.confidence,
+  ]);
 
   const saveStyle = async (kind: ReplyKind) => {
     if (!analysis) return;
@@ -934,7 +1132,7 @@ function AssistantPanel({
   };
 
   return (
-    <section className="panel scroll assistant">
+    <section className="panel scroll assistant" hidden={!visible}>
       <div className="panel-head">
         <div>
           <b>AI 销售助手</b>
@@ -944,7 +1142,7 @@ function AssistantPanel({
           <button
             className="secondary"
             disabled={analyzing || !settings?.enabled}
-            onClick={analyze}
+            onClick={() => analyze()}
             title="按当前对话和补充要求重新生成"
           >
             <RefreshCw size={14} /> 重新生成
@@ -977,11 +1175,13 @@ function AssistantPanel({
           <button
             className="primary wide"
             disabled={analyzing || !canAnalyze(frame)}
-            onClick={analyze}
+            onClick={() => analyze()}
           >
             <Sparkles size={16} />
             {analyzing
-              ? "正在分析当前对话…"
+              ? settings?.hermes_enabled
+                ? "Hermes 正在生成回复…"
+                : "正在分析当前对话…"
               : analysis
                 ? "按新要求重新生成"
                 : "分析当前对话"}
@@ -1014,17 +1214,36 @@ function AssistantPanel({
                     canFillNow={canFill(frame, customer) && !stale}
                     styleSaved={styleSaved.includes(kind)}
                     styleLearning={settings.style_learning}
-                    onChange={(v) =>
-                      setAnalysis((a) => (a ? updateReply(a, kind, v) : a))
-                    }
+                    onChange={(v) => {
+                      setAnalysis((a) => (a ? updateReply(a, kind, v) : a));
+                      if (filled?.kind === kind) setFilled(null);
+                    }}
                     onCopy={() => copyKind(kind)}
                     onFill={() => fill(kind)}
                     onStyle={() => saveStyle(kind)}
                   />
                 ))}
               </div>
+              {filled && (
+                <div className="confirm-send">
+                  <div>
+                    <b>已填入微信输入框（{REPLY_LABELS[filled.kind]}）</b>
+                    <small>
+                      请核对客户「{filled.customer}」和输入内容；确认后才会按回车发送，不会自动发送或重试。
+                    </small>
+                  </div>
+                  <button
+                    className="primary"
+                    disabled={sending || stale || !canFill(frame, customer)}
+                    onClick={confirmSend}
+                  >
+                    <Check size={15} />
+                    {sending ? "正在确认…" : "确认发送"}
+                  </button>
+                </div>
+              )}
               <p className="hint">
-                放进微信只写入输入框，不会按回车或发送；发送前请核对客户、焦点和内容，由你本人确认。已有输入不覆盖；无法安全填入时会保留复制。首次使用若提示无辅助功能权限，请在“系统设置 → 隐私与安全性 → 辅助功能”中勾选会话助手，授权后重新打开应用。
+                放进微信只写入输入框，不会按回车或发送；点击“确认发送”后才会复核客户、焦点和输入内容并按回车一次，发送前请再次核对。已有输入不覆盖；无法安全填入时会保留复制。首次使用若提示无辅助功能权限，请在“系统设置 → 隐私与安全性 → 辅助功能”中勾选会话助手，授权后重新打开应用。
                 {memoryUsed > 0 && ` 本次参考了 ${memoryUsed} 条当前客户记忆。`}
               </p>
             </>

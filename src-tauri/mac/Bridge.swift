@@ -1404,6 +1404,147 @@ private func performFill(
   }
 }
 
+
+private func postReturnKey(pid: pid_t) -> Bool {
+  guard
+    let source = CGEventSource(stateID: .combinedSessionState),
+    let down = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: true),
+    let up = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: false)
+  else { return false }
+  down.flags = []
+  up.flags = []
+  if CGPreflightPostEventAccess() {
+    down.post(tap: .cghidEventTap)
+    usleep(50_000)
+    up.post(tap: .cghidEventTap)
+  } else {
+    down.postToPid(pid)
+    usleep(50_000)
+    up.postToPid(pid)
+  }
+  return true
+}
+
+private func performSend(
+  _ running: NSRunningApplication, _ text: String, _ target: Target
+) async -> FillResult {
+  guard let front = NSWorkspace.shared.frontmostApplication,
+    front.processIdentifier == running.processIdentifier
+  else {
+    return FillResult(status: "unsafe", message: "微信不在前台，未发送。", diagnostic: "front=notWeChat")
+  }
+  guard let liveTarget = WeChatWindow.current(), liveTarget.id == target.id else {
+    return FillResult(
+      status: "unsafe", message: "微信窗口已切换或被遮挡，未发送。", diagnostic: "window=changed")
+  }
+  let app = AXUIElementCreateApplication(running.processIdentifier)
+  _ = AXUIElementSetMessagingTimeout(app, 0.25)
+  let located = locateWindow(app, target)
+  guard let window = located.window, let windowAX = axFrame(window) else {
+    return FillResult(
+      status: "unsafe", message: "无法确认微信当前窗口，未发送。", diagnostic: "window=none")
+  }
+  let focus = axFetch(app, kAXFocusedUIElementAttribute)
+  let focused = focus.code == .success ? axElement(focus.value) : nil
+  var field: AXUIElement?
+  var placeholder = ""
+  if let focused, axParentWindow(focused).map({ CFEqual($0, window) }) ?? false,
+    let frame = axFrame(focused), isPlausibleInputFrame(frame, windowAX)
+  {
+    let role = axText(focused, kAXRoleAttribute) ?? ""
+    let subrole = axText(focused, kAXSubroleAttribute) ?? ""
+    placeholder = axText(focused, kAXPlaceholderValueAttribute) ?? ""
+    let title = axText(focused, kAXTitleAttribute) ?? ""
+    if (role == "AXTextArea" || role == "AXTextField"),
+      !isSearchLike(subrole, placeholder, title)
+    {
+      field = focused
+    }
+  }
+  if field == nil {
+    let candidates = collectInputs(root: window, windowFrame: windowAX, focused: focused)
+    if let best = candidates.first {
+      field = best.element
+      placeholder = axText(best.element, kAXPlaceholderValueAttribute) ?? ""
+    }
+  }
+  guard let field, let fieldFrame = axFrame(field) else {
+    return FillResult(
+      status: "unsafe", message: "找不到可校验的聊天输入框，未发送；请勿重复尝试。",
+      diagnostic: "field=notFound")
+  }
+  if let parent = axParentWindow(field), !CFEqual(parent, window) {
+    return FillResult(status: "unsafe", message: "输入框不属于当前微信窗口，未发送。", diagnostic: "field=otherWindow")
+  }
+  if currentInput(app, field, fieldFrame) == nil {
+    guard clickAt(CGPoint(x: fieldFrame.midX, y: fieldFrame.midY), pid: running.processIdentifier) else {
+      return FillResult(status: "unsafe", message: "无法聚焦聊天输入框，未发送。", diagnostic: "focus=clickFailed")
+    }
+    try? await Task.sleep(nanoseconds: 180_000_000)
+  }
+  guard NSWorkspace.shared.frontmostApplication?.processIdentifier == running.processIdentifier,
+    WeChatWindow.current()?.id == target.id,
+    currentInput(app, field, fieldFrame) != nil
+  else {
+    return FillResult(status: "unsafe", message: "发送前焦点或窗口已变化，未发送。", diagnostic: "focus=changed")
+  }
+  var check = await verifyInput(target, windowAX, field, fieldFrame, placeholder, text)
+  if case .unknown = check.0 {
+    try? await Task.sleep(nanoseconds: 150_000_000)
+    check = await verifyInput(target, windowAX, field, fieldFrame, placeholder, text)
+  }
+  guard case .matched = check.0 else {
+    return FillResult(
+      status: "unsafe",
+      message: "输入框内容与待发送回复不一致或无法确认，未发送。",
+      diagnostic: "readback=\(check.1)")
+  }
+  guard NSWorkspace.shared.frontmostApplication?.processIdentifier == running.processIdentifier,
+    WeChatWindow.current()?.id == target.id,
+    currentInput(app, field, fieldFrame) != nil
+  else {
+    return FillResult(status: "unsafe", message: "发送前焦点或窗口已变化，未发送。", diagnostic: "preSend=changed")
+  }
+  guard postReturnKey(pid: running.processIdentifier) else {
+    return FillResult(status: "unsafe", message: "无法向微信发送回车事件，未发送。", diagnostic: "return=postFailed")
+  }
+  var last = check
+  for _ in 0..<4 {
+    try? await Task.sleep(nanoseconds: 400_000_000)
+    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == running.processIdentifier,
+      WeChatWindow.current()?.id == target.id
+    else {
+      return FillResult(
+        status: "sent_unverified",
+        message: "已按回车，但微信窗口或焦点发生变化，无法确认是否发送；请立即核对微信，不会自动重试。",
+        diagnostic: "send=return,postSend=focusChanged")
+    }
+    last = await verifyInput(target, windowAX, field, fieldFrame, placeholder, text)
+    if case .empty = last.0 {
+      return FillResult(
+        status: "sent", message: "已按回车发送给当前客户，请核对微信。",
+        diagnostic: "send=return,postSend=\(last.1)")
+    }
+  }
+  switch last.0 {
+  case .matched:
+    return FillResult(
+      status: "unsafe",
+      message: "已按回车，但内容仍在输入框，未确认发送；请手动核对，不会自动重试。",
+      diagnostic: "send=return,postSend=\(last.1)")
+  case .mismatch:
+    return FillResult(
+      status: "unsafe",
+      message: "已按回车，但输入框未清空或内容有变化，可能未发送；请手动核对，不会自动重试。",
+      diagnostic: "send=return,postSend=\(last.1)")
+  case .unknown, .empty:
+    return FillResult(
+      status: "sent_unverified",
+      message: "已按回车，但无法确认是否发送成功，请立即核对微信；不会自动重试。",
+      diagnostic: "send=return,postSend=\(last.1)")
+  }
+}
+
 /// Confirms a fresh frame still shows the expected customer, activates WeChat,
 /// finds and clicks the chat input, fills only when empty, verifies the result,
 /// and never presses Return or sends.
@@ -1471,6 +1612,66 @@ public func sidecarFill(
       return
     }
     let result = await performFill(running, text, target)
+    fillCallback(result.status, result.message, result.diagnostic, callback)
+  }
+}
+
+
+/// Sends only after the user explicitly confirms in the app. Rechecks the
+/// expected customer, WeChat frontmost window, input focus and that the input
+/// still matches the confirmed reply before posting a single Return key.
+/// Never retries and never called automatically by filling.
+@_cdecl("sidecar_send")
+public func sidecarSend(
+  _ expectedPtr: UnsafePointer<CChar>, _ textPtr: UnsafePointer<CChar>,
+  _ callback: @escaping @convention(c) (UnsafePointer<CChar>) -> Void
+) {
+  dispatchPrecondition(condition: .onQueue(.main))
+  let expected = normalizedTitle(String(cString: expectedPtr))
+  let text = String(cString: textPtr)
+  if expected.isEmpty || text.isEmpty {
+    fillCallback("unsafe", "内容或客户为空，未发送。", "input=empty", callback)
+    return
+  }
+  let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+  guard AXIsProcessTrustedWithOptions(options) else {
+    fillCallback("denied", "请在系统设置 → 隐私与安全性 → 辅助功能 中允许会话助手；未发送。", "permission=denied", callback)
+    return
+  }
+  guard
+    let running = NSRunningApplication.runningApplications(withBundleIdentifier: WeChatWindow.bundle)
+      .first(where: { !$0.isHidden })
+  else {
+    fillCallback("unsafe", "未找到微信窗口，未发送。", "wechat=notRunning", callback)
+    return
+  }
+  Task { @MainActor in
+    guard let liveTitle = await capTitle() else {
+      fillCallback("unsafe", "无法确认微信当前会话，未发送。", "title=unreadable", callback)
+      return
+    }
+    guard !liveTitle.isEmpty, liveTitle == expected else {
+      fillCallback("mismatch", "微信当前会话已切换或不是待发送客户，未发送。", "title=mismatch", callback)
+      return
+    }
+    guard let target = WeChatWindow.current() else {
+      fillCallback("unsafe", "未找到可见微信窗口，未发送。", "window=none", callback)
+      return
+    }
+    _ = running.activate(options: [.activateAllWindows])
+    guard await waitFrontmost(running) else {
+      fillCallback("unsafe", "未能将微信切到前台，未发送。", "front=timeout", callback)
+      return
+    }
+    guard let afterTarget = WeChatWindow.current(), afterTarget.id == target.id else {
+      fillCallback("unsafe", "激活微信后窗口已切换，未发送。", "window=changed", callback)
+      return
+    }
+    guard let titleAfter = await capTitle(), titleAfter == expected else {
+      fillCallback("mismatch", "微信当前会话已切换或不是待发送客户，未发送。", "title=changedAfterActivate", callback)
+      return
+    }
+    let result = await performSend(running, text, target)
     fillCallback(result.status, result.message, result.diagnostic, callback)
   }
 }

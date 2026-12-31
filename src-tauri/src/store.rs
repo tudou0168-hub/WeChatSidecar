@@ -14,6 +14,9 @@ pub struct Settings {
     pub model: String,
     pub enabled: bool,
     pub style_learning: bool,
+    pub hermes_enabled: bool,
+    pub hermes_skill: String,
+    pub auto_generate: bool,
 }
 
 impl Default for Settings {
@@ -23,12 +26,27 @@ impl Default for Settings {
             model: "gpt-4o-mini".into(),
             enabled: false,
             style_learning: false,
+            hermes_enabled: false,
+            hermes_skill: "wechat-sales-reply".into(),
+            auto_generate: false,
         }
     }
 }
 
 impl Settings {
     pub fn validate(&self) -> Result<(), String> {
+        if self.hermes_enabled {
+            let skill = self.hermes_skill.trim();
+            if skill.is_empty()
+                || skill.len() > 80
+                || !skill
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            {
+                return Err("Hermes 技能名称只能包含字母、数字、-、_、.，且不能为空".into());
+            }
+            return Ok(());
+        }
         let e = self.endpoint.trim();
         if !(e.starts_with("http://") || e.starts_with("https://")) || e.len() > 500 {
             return Err("模型地址需以 http:// 或 https:// 开头".into());
@@ -50,6 +68,9 @@ pub struct SettingsView {
     pub model: String,
     pub enabled: bool,
     pub style_learning: bool,
+    pub hermes_enabled: bool,
+    pub hermes_skill: String,
+    pub auto_generate: bool,
     pub has_key: bool,
 }
 
@@ -94,6 +115,9 @@ pub fn settings_with_key(s: &Settings) -> SettingsView {
         model: s.model.clone(),
         enabled: s.enabled,
         style_learning: s.style_learning,
+        hermes_enabled: s.hermes_enabled,
+        hermes_skill: s.hermes_skill.clone(),
+        auto_generate: s.auto_generate,
         has_key: keychain_get().is_some(),
     }
 }
@@ -187,5 +211,18 @@ mod tests {
         assert!(s.validate().is_ok());
         s.model = " ".into();
         assert!(s.validate().is_err());
+        let mut h = Settings::default();
+        h.enabled = true;
+        h.hermes_enabled = true;
+        h.endpoint = "".into();
+        h.model = "".into();
+        assert!(h.validate().is_ok());
+        h.hermes_skill = "bad skill;rm".into();
+        assert!(h.validate().is_err());
+        h.hermes_skill = "wechat-sales-reply".into();
+        let json = serde_json::to_string(&h).unwrap();
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert!(back.hermes_enabled);
+        assert_eq!(back.hermes_skill, "wechat-sales-reply");
     }
 }

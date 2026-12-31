@@ -442,6 +442,34 @@ button:disabled {
   background: var(--bg);
   box-shadow: 0 1px 4px #142e2415;
 }
+[hidden] {
+  display: none !important;
+}
+.confirm-send {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 10px;
+  border: 1px solid #c7dccd;
+  border-radius: 10px;
+  background: var(--sub);
+}
+.confirm-send > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+}
+.confirm-send small {
+  color: var(--muted, #66756b);
+  font-size: 11px;
+  line-height: 1.45;
+}
+.confirm-send button {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
 .panel {
   flex: 1;
   min-height: 0;

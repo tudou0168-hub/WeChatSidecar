@@ -19,6 +19,13 @@ pub trait WindowReader {
             diagnostic: None,
         })
     }
+    fn send(_app: &AppHandle, _expected_customer: &str, _text: &str) -> Result<FillOutcome, String> {
+        Ok(FillOutcome {
+            status: "unsupported".into(),
+            message: "当前系统不支持确认发送，内容仍保留在输入框。".into(),
+            diagnostic: None,
+        })
+    }
 }
 pub struct Desktop;
 #[cfg(target_os = "macos")]

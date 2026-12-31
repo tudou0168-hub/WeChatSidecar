@@ -11,6 +11,7 @@ import {
   frameCustomerKey,
   isCacheStale,
   shouldAcceptResult,
+  shouldAutoGenerate,
   updateReply,
 } from "../src/assistant.ts";
 
@@ -111,4 +112,21 @@ test("analysis cache remembers same customer and marks updated chat stale", () =
   assert.equal(cache.size, ANALYSIS_CACHE_LIMIT);
   assert.equal(cache.has(keyA), false);
   assert.equal(cache.has(keyB), false);
+});
+
+test("auto generation triggers only for new peer messages in the same confirmed customer", () => {
+  const base = frame("客户甲", "reading", 1, ["在吗"]);
+  const fp = conversationFingerprint(base.result.messages);
+  assert.equal(shouldAutoGenerate(true, true, false, base, "客户甲", "old"), true);
+  assert.equal(shouldAutoGenerate(true, true, false, base, "客户甲", fp), false);
+  assert.equal(shouldAutoGenerate(true, true, true, base, "客户甲", "old"), false);
+  assert.equal(shouldAutoGenerate(false, true, false, base, "客户甲", "old"), false);
+  assert.equal(shouldAutoGenerate(true, false, false, base, "客户甲", "old"), false);
+  assert.equal(shouldAutoGenerate(true, true, false, base, "客户乙", "old"), false);
+  const meLast = frame("客户甲", "reading", 1, ["在吗", "我晚点回复"]);
+  meLast.result.messages[1].side = "me";
+  assert.equal(shouldAutoGenerate(true, true, false, meLast, "客户甲", "old"), false);
+  const newPeer = frame("客户甲", "reading", 1, ["在吗", "我晚点回复", "今天能发货吗"]);
+  newPeer.result.messages[1].side = "me";
+  assert.equal(shouldAutoGenerate(true, true, false, newPeer, "客户甲", fp), true);
 });

@@ -31,6 +31,9 @@ export type SettingsView = {
   model: string;
   enabled: boolean;
   style_learning: boolean;
+  hermes_enabled: boolean;
+  hermes_skill: string;
+  auto_generate: boolean;
   has_key: boolean;
 };
 export type MemoryItem = {
@@ -154,4 +157,24 @@ export function fillOutcomeMessage(
     ? "已复制到剪贴板，可手动粘贴。"
     : "请手动选中文字复制。";
   return `${message} ${fallback}`;
+}
+
+/** Auto-generate only for a new peer message in the same locked customer conversation. */
+export function shouldAutoGenerate(
+  enabled: boolean,
+  autoGenerate: boolean,
+  analyzing: boolean,
+  frame: Frame,
+  customer: string,
+  handledFingerprint: string,
+): boolean {
+  if (!enabled || !autoGenerate || analyzing) return false;
+  if (!canAnalyze(frame) || !canFill(frame, customer)) return false;
+  const lines = (frame.result?.messages ?? [])
+    .filter((m) => m.text.trim())
+    .map(({ side, text }) => ({ side, text }));
+  if (!lines.length) return false;
+  const last = lines[lines.length - 1];
+  if (last.side !== "peer") return false;
+  return conversationFingerprint(lines) !== handledFingerprint;
 }

@@ -79,6 +79,12 @@ struct SettingsEdit {
     #[serde(default)]
     style_learning: bool,
     #[serde(default)]
+    hermes_enabled: bool,
+    #[serde(default)]
+    hermes_skill: Option<String>,
+    #[serde(default)]
+    auto_generate: bool,
+    #[serde(default)]
     api_key: Option<String>,
     #[serde(default)]
     clear_key: bool,
@@ -90,6 +96,15 @@ impl SettingsEdit {
             model: self.model.trim().to_string(),
             enabled: self.enabled,
             style_learning: self.style_learning,
+            hermes_enabled: self.hermes_enabled,
+            hermes_skill: self
+                .hermes_skill
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("wechat-sales-reply")
+                .to_string(),
+            auto_generate: self.auto_generate,
         }
     }
 }
@@ -139,6 +154,9 @@ fn save_settings(edit: SettingsEdit) -> Result<store::SettingsView, String> {
 fn test_model(edit: SettingsEdit) -> Result<String, String> {
     let s = edit.settings();
     s.validate()?;
+    if s.hermes_enabled {
+        return llm::test_hermes(&s.hermes_skill);
+    }
     let key = draft_key(&edit)?;
     if key.is_empty() && !is_local_endpoint(&s.endpoint) {
         return Err("请先填写 API Key（本机地址可留空）".into());
@@ -173,10 +191,15 @@ fn analyze_chat(req: AnalyzeRequest) -> Result<ChatReply, String> {
         return Err("尚未启用模型分析：请在模型设置中填写地址、模型并勾选启用。".into());
     }
     settings.validate()?;
-    let key = store::keychain_get().unwrap_or_default();
-    if key.is_empty() && !is_local_endpoint(&settings.endpoint) {
-        return Err("尚未配置 API Key：请在模型设置中保存密钥（仅存入系统钥匙串）。".into());
-    }
+    let key = if settings.hermes_enabled {
+        String::new()
+    } else {
+        let key = store::keychain_get().unwrap_or_default();
+        if key.is_empty() && !is_local_endpoint(&settings.endpoint) {
+            return Err("尚未配置 API Key：请在模型设置中保存密钥（仅存入系统钥匙串）。".into());
+        }
+        key
+    };
     let customer = req.customer.trim();
     if customer.is_empty() || customer.chars().count() > 60 {
         return Err("当前客户标题不可用，无法分析。".into());
@@ -213,15 +236,26 @@ fn analyze_chat(req: AnalyzeRequest) -> Result<ChatReply, String> {
         }
     }
     let memory_used = memory_lines.len();
-    let analysis = llm::analyze(
-        &settings,
-        &key,
-        customer,
-        &messages,
-        &req.instruction,
-        &memory_lines,
-        &style,
-    )?;
+    let analysis = if settings.hermes_enabled {
+        llm::analyze_hermes(
+            &settings,
+            customer,
+            &messages,
+            &req.instruction,
+            &memory_lines,
+            &style,
+        )?
+    } else {
+        llm::analyze(
+            &settings,
+            &key,
+            customer,
+            &messages,
+            &req.instruction,
+            &memory_lines,
+            &style,
+        )?
+    };
     Ok(ChatReply {
         analysis,
         memory_used,
@@ -310,6 +344,33 @@ async fn fill_reply(
         .map_err(|e| format!("填入任务失败，请手动粘贴（已复制）：{e}"))?
 }
 
+fn check_send_target(snapshot: Option<&Snapshot>, expected_customer: &str) -> Result<(), String> {
+    check_fill_target(snapshot, expected_customer).map_err(|e| {
+        e.replace("已保留复制，请手动粘贴", "不会发送，请核对微信")
+            .replace("已保留复制", "不会发送")
+    })
+}
+
+#[tauri::command]
+async fn send_reply(
+    app: tauri::AppHandle,
+    customer: String,
+    text: String,
+) -> Result<FillOutcome, String> {
+    let text = text.trim().to_string();
+    if text.is_empty() {
+        return Err("回复内容为空".into());
+    }
+    if text.chars().count() > 1000 {
+        return Err("回复过长，请缩短后再发送".into());
+    }
+    let snapshot = CURRENT.lock().ok().and_then(|s| s.clone());
+    check_send_target(snapshot.as_ref(), &customer)?;
+    tauri::async_runtime::spawn_blocking(move || Desktop::send(&app, &customer, &text))
+        .await
+        .map_err(|e| format!("发送任务失败，请立即核对微信：{e}"))?
+}
+
 fn main() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
@@ -326,7 +387,8 @@ fn main() {
             memory_add_note,
             memory_style_save,
             memory_style_list,
-            fill_reply
+            fill_reply,
+            send_reply
         ])
         .setup(|app| {
             let w = app.get_webview_window("main").unwrap();
@@ -390,6 +452,10 @@ mod tests {
         assert!(check_fill_target(Some(&snap("B", "reading", 0.9)), "A").is_err());
         assert!(check_fill_target(Some(&snap("A", "scanning", 0.9)), "A").is_err());
         assert!(check_fill_target(Some(&snap("A", "reading", 0.4)), "A").is_err());
+        assert!(check_send_target(Some(&snap("A", "reading", 0.9)), "A").is_ok());
+        assert!(check_send_target(Some(&snap("A", "reading", 0.9)), "B").is_err());
+        assert!(check_send_target(Some(&snap("A", "scanning", 0.9)), "A").is_err());
+        assert!(check_send_target(None, "A").is_err());
     }
     #[test]
     fn local_endpoints_detected() {
