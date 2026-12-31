@@ -61,7 +61,7 @@ fn latest(after: u64) -> Option<Snapshot> {
 }
 #[tauri::command]
 fn control(window: WebviewWindow, op: i32, a: i32, b: i32) -> Result<(), String> {
-    if !(0..=7).contains(&op)
+    if !(0..=8).contains(&op)
         || (op == 3 && !(0..3).contains(&a))
         || (op == 5 && (!(-1..=620).contains(&a) || !(50..=440).contains(&b)))
     {

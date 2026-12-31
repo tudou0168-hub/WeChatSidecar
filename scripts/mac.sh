@@ -30,6 +30,7 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 codesign --force --sign - "$app/Contents/Frameworks/libChatCapture.dylib"
-codesign --force --sign - "$app"
+# Stable designated requirement so Screen Recording / Accessibility grants survive rebuilds.
+codesign --force --sign - --identifier "local.sidecar.chatdesk" --requirements '=designated => identifier "local.sidecar.chatdesk"' "$app"
 codesign --verify --deep --strict "$app"
 echo "$app"

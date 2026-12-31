@@ -442,6 +442,7 @@ function App() {
                   setShowModel(true);
                   setPrefs(false);
                 }}
+                onOpenAccessibility={() => run(8)}
               />
             ) : (
               <section className="panel">
@@ -754,11 +755,11 @@ function ReplyCard({
           onClick={onFill}
           title={
             canFillNow
-              ? "只填入输入框，不发送"
+              ? "只填入微信输入框，不按回车、不发送"
               : "客户或识别状态已变化，请重新分析"
           }
         >
-          填入微信
+          放进微信
         </button>
         {styleLearning && (
           <button
@@ -778,10 +779,12 @@ function AssistantPanel({
   frame,
   settings,
   onOpenModel,
+  onOpenAccessibility,
 }: {
   frame: Frame;
   settings: SettingsView | null;
   onOpenModel: () => void;
+  onOpenAccessibility: () => void;
 }) {
   const r = frame.result;
   const customer = (r?.title ?? "").trim();
@@ -793,6 +796,7 @@ function AssistantPanel({
   const [msg, setMsg] = useState("");
   const [copiedKind, setCopiedKind] = useState<ReplyKind | "">("");
   const [styleSaved, setStyleSaved] = useState<ReplyKind[]>([]);
+  const [accessDenied, setAccessDenied] = useState(false);
   const seq = useRef(0);
   const alive = useRef(true);
   useEffect(
@@ -856,6 +860,7 @@ function AssistantPanel({
     if (!analysis) return;
     const text = analysis.replies[kind].text.trim();
     if (!text) return;
+    setAccessDenied(false);
     let copiedOk = true;
     try {
       await navigator.clipboard.writeText(text);
@@ -878,8 +883,10 @@ function AssistantPanel({
         text,
       });
       setMsg(fillOutcomeMessage(outcome.status, outcome.message, copiedOk));
+      if (outcome.status === "denied") setAccessDenied(true);
     } catch (e) {
       setMsg(fillOutcomeMessage("error", String(e), copiedOk));
+      if (String(e).includes("辅助功能")) setAccessDenied(true);
     }
   };
 
@@ -977,12 +984,17 @@ function AssistantPanel({
                 ))}
               </div>
               <p className="hint">
-                填入只写入微信输入框，不会按回车或发送；发送前请核对客户、焦点和内容，由你本人确认。已有输入不覆盖；无法安全填入时会保留复制。
+                放进微信只写入输入框，不会按回车或发送；发送前请核对客户、焦点和内容，由你本人确认。已有输入不覆盖；无法安全填入时会保留复制。首次使用若提示无辅助功能权限，请在“系统设置 → 隐私与安全性 → 辅助功能”中勾选会话助手，授权后重新打开应用。
                 {memoryUsed > 0 && ` 本次参考了 ${memoryUsed} 条当前客户记忆。`}
               </p>
             </>
           )}
           {msg && <div className="notice ok">{msg}</div>}
+          {accessDenied && (
+            <button className="secondary" onClick={onOpenAccessibility}>
+              打开辅助功能设置
+            </button>
+          )}
         </>
       )}
     </section>

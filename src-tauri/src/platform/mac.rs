@@ -61,7 +61,7 @@ impl WindowReader for Desktop {
         })
         .map_err(|e| e.to_string())?;
         let raw = rx
-            .recv_timeout(Duration::from_secs(4))
+            .recv_timeout(Duration::from_secs(6))
             .map_err(|_| "填入超时，请手动粘贴（已复制）。".to_string())?;
         serde_json::from_str::<FillOutcome>(&raw).map_err(|_| "填入结果无法解析，请手动粘贴。".into())
     }
