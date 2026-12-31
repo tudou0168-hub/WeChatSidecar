@@ -582,7 +582,7 @@ function ModelSettings({
     ["OpenAI", "https://api.openai.com/v1"],
     ["DeepSeek", "https://api.deepseek.com/v1"],
     ["LM Studio", "http://127.0.0.1:1234/v1"],
-    ["Hermes", "http://127.0.0.1:8080/v1"],
+    ["Hermes", "http://127.0.0.1:8645/v1"],
   ];
   return (
     <section className="prefs scroll">
@@ -655,7 +655,7 @@ function ModelSettings({
         </button>
       )}
       <p className="hint">
-        Hermes / LM Studio 为本机服务预设，请按实际监听端口修改地址；未验证服务是否已启动。不启用则不会发起任何模型请求。
+        Hermes 默认使用本机代理端口 8645（需填写 Hermes 的 proxy_token 作为 API Key）；LM Studio 默认端口 1234，本机地址可留空密钥。请按实际监听端口修改地址；未验证服务是否已启动。不启用则不会发起任何模型请求。
       </p>
     </section>
   );

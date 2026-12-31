@@ -490,14 +490,15 @@ pub fn analyze(
         return Err("当前没有可分析的对话文字".into());
     }
     let user = build_user_prompt(customer, messages, instruction, memory, style);
-    let body = completion_body(&settings.model, SYSTEM_PROMPT, &user, 900);
+    let body = completion_body(&settings.model, SYSTEM_PROMPT, &user, 1600);
     let content = call_chat(&settings.endpoint, key, &body, 60)?;
     parse_analysis(&content)
 }
 
 pub fn test_connection(settings: &Settings, key: &str) -> Result<String, String> {
     settings.validate()?;
-    let body = completion_body(&settings.model, "You are a connection test. Reply with OK.", "OK", 16);
+    // Reasoning models may spend tokens on reasoning_content before final content.
+    let body = completion_body(&settings.model, "You are a connection test. Reply with OK.", "OK", 256);
     let content = call_chat(&settings.endpoint, key, &body, 20)?;
     let text = content.trim();
     if text.is_empty() {
