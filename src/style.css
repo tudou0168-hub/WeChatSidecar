@@ -843,3 +843,45 @@ button.link {
   color: var(--green);
   text-decoration: underline;
 }
+
+/* Auto mode */
+.auto-card {
+  border: 1px solid var(--line, #ddd);
+  border-radius: 10px;
+  padding: 10px;
+  margin-bottom: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: color-mix(in srgb, currentColor 3%, transparent);
+}
+.auto-head, .auto-session-title, .auto-actions, .auto-binding-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.auto-head small, .auto-session-title small, .auto-audit small { display: block; opacity: .72; font-size: .82em; }
+.auto-phase { font-size: .78em; padding: 2px 7px; border-radius: 999px; background: color-mix(in srgb, currentColor 10%, transparent); }
+.auto-phase-countdown, .auto-phase-generating, .auto-phase-sending, .auto-phase-debouncing { color: #b45309; font-weight: 600; }
+.auto-phase-paused { color: #b91c1c; font-weight: 600; }
+.auto-bind { display: flex; gap: 6px; }
+.auto-bind input { flex: 1; min-width: 0; }
+.auto-session { display: flex; flex-direction: column; gap: 7px; }
+.auto-pending p, .auto-draft {
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin: 5px 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: color-mix(in srgb, currentColor 7%, transparent);
+}
+.auto-detail { margin: 0; }
+.auto-actions { justify-content: flex-start; flex-wrap: wrap; }
+.auto-details summary, .auto-audit summary { cursor: pointer; font-size: .86em; padding: 3px 0; }
+.auto-binding-row { padding: 5px 0; border-top: 1px solid color-mix(in srgb, currentColor 10%, transparent); }
+.auto-binding-row > div { min-width: 0; flex: 1; }
+.auto-binding-row small { display: block; opacity: .7; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.auto-audit-list { list-style: none; margin: 5px 0; padding: 0; max-height: 220px; overflow: auto; display: flex; flex-direction: column; gap: 6px; }
+.auto-audit-list li { border-top: 1px solid color-mix(in srgb, currentColor 10%, transparent); padding-top: 5px; }
+.auto-audit-list p { margin: 3px 0; word-break: break-word; white-space: pre-wrap; }

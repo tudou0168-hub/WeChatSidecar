@@ -36,7 +36,6 @@ import {
   fillOutcomeMessage,
   frameCustomerKey,
   isCacheStale,
-  shouldAutoGenerate,
   updateReply,
   type Analysis,
   type AnalysisCacheEntry,
@@ -522,7 +521,6 @@ function ModelSettings({
   const [styleLearning, setStyleLearning] = useState(settings.style_learning);
   const [hermesEnabled, setHermesEnabled] = useState(settings.hermes_enabled);
   const [hermesSkill, setHermesSkill] = useState(settings.hermes_skill || "wechat-sales-reply");
-  const [autoGenerate, setAutoGenerate] = useState(settings.auto_generate);
   const [apiKey, setApiKey] = useState("");
   const [hasKey, setHasKey] = useState(settings.has_key);
   const [busy, setBusy] = useState(false);
@@ -536,7 +534,7 @@ function ModelSettings({
     styleLearning,
     hermesEnabled,
     hermesSkill: hermesSkill.trim(),
-    autoGenerate: enabled && autoGenerate,
+    autoGenerate: false,
     apiKey: apiKey.trim() || null,
     clearKey: false,
     ...extra,
@@ -612,7 +610,6 @@ function ModelSettings({
             setHermesEnabled(on);
             if (on) {
               setEnabled(true);
-              setAutoGenerate(true);
             }
           }}
         />
@@ -673,19 +670,8 @@ function ModelSettings({
         />
         <span>
           {hermesEnabled
-            ? "启用 Hermes 分析（点击“分析”或开启下方自动生成时，调用本机 Hermes）"
-            : "启用此模型（点击“分析”时，将当前对话和当前客户记忆脱敏后发送到上述地址）"}
-        </span>
-      </label>
-      <label className="check">
-        <input
-          type="checkbox"
-          checked={enabled && autoGenerate}
-          disabled={!enabled}
-          onChange={(e) => setAutoGenerate(e.target.checked)}
-        />
-        <span>
-          新消息到达时自动生成并填入微信输入框（只填入推荐回复；不自动发送，仍需我点“确认发送”）
+            ? "启用 Hermes 分析（点击“分析”或自动模式生成时，调用本机 Hermes）"
+            : "启用此模型（点击“分析”或自动模式生成时，将当前对话和当前客户记忆脱敏后发送到上述地址）"}
         </span>
       </label>
       <label className="check">
@@ -714,7 +700,7 @@ function ModelSettings({
         </button>
       )}
       <p className="hint">
-        云端模式选择 OpenAI / DeepSeek 预设或填写其他兼容地址，并填入对应 API Key；本机服务可留空密钥。Hermes 模式需要本机可用的 <code>hermes</code> 命令（或设置环境变量 <code>SIDECAR_HERMES_BIN</code>）。不勾选启用则不会发起任何模型请求。<b>“放进微信”后还需你本人点击“确认发送”，应用不会自动发送。</b>
+        云端模式选择 OpenAI / DeepSeek 预设或填写其他兼容地址，并填入对应 API Key；本机服务可留空密钥。Hermes 模式需要本机可用的 <code>hermes</code> 命令（或设置环境变量 <code>SIDECAR_HERMES_BIN</code>）。不勾选启用则不会发起任何模型请求。自动读取与发送需在助手面板顶部单独开启“自动模式”并绑定当前客户；默认关闭，高风险或异常会暂停，手动按钮仍可随时使用。
       </p>
     </section>
   );
@@ -836,6 +822,425 @@ function ReplyCard({
   );
 }
 
+
+type AutoBindingView = {
+  title: string;
+  customer: string;
+  auto: boolean;
+  paused: boolean;
+  pause_reason: string;
+  draft: string;
+};
+type AutoAuditView = {
+  id: number;
+  ts: string;
+  customer: string;
+  text: string;
+  kind: string;
+  model: string;
+  result: string;
+  detail: string;
+};
+type AutoPendingView = {
+  title: string;
+  customer: string;
+  text: string;
+  model: string;
+  remaining_ms: number;
+};
+type AutoCurrentView = {
+  title: string;
+  customer: string;
+  bound: boolean;
+  auto: boolean;
+  paused: boolean;
+  pause_reason: string;
+  draft: string;
+};
+type AutoState = {
+  enabled: boolean;
+  model_enabled: boolean;
+  current: AutoCurrentView | null;
+  bindings: AutoBindingView[];
+  audit: AutoAuditView[];
+  pending: AutoPendingView | null;
+  generating: string | null;
+  phase: string;
+  detail: string;
+};
+const AUTO_PHASES: Record<string, string> = {
+  model_disabled: "模型未启用",
+  off: "总开关已关闭",
+  inactive: "等待微信会话",
+  unbound: "未绑定客户",
+  paused: "已暂停",
+  customer_off: "本客户未开启",
+  countdown: "倒计时中",
+  generating: "生成中",
+  debouncing: "等待消息稳定",
+  sending: "正在发送",
+  idle: "等待新消息",
+};
+const AUTO_RESULTS: Record<string, string> = {
+  sent: "已自动发送",
+  sent_unverified: "结果待核对",
+  cancelled: "已取消",
+  paused_manual: "暂停 · 手动接管",
+  paused_high_risk: "暂停 · 高风险",
+  paused_model_failed: "暂停 · 模型失败",
+  paused_invalid_reply: "暂停 · 回复校验",
+  paused_fill_failed: "暂停 · 填入失败",
+  paused_send_failed: "暂停 · 发送失败",
+  paused_send_unverified: "暂停 · 结果待核对",
+};
+
+function AutoPanel({
+  visible,
+  frame,
+  settings,
+  onOpenModel,
+}: {
+  visible: boolean;
+  frame: Frame;
+  settings: SettingsView | null;
+  onOpenModel: () => void;
+}) {
+  const [state, setState] = useState<AutoState | null>(null);
+  const [alias, setAlias] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState("");
+  const [err, setErr] = useState("");
+  const currentTitle = (frame.result?.title ?? "").trim();
+  const liveBindable = frame.source === "live" && customerLocked(frame);
+  const current = state?.current;
+  const refresh = async () => {
+    try {
+      const next = await invoke<AutoState>("automation_state");
+      setState(next);
+      if (!next.current?.bound && currentTitle) setAlias((a) => a || currentTitle);
+    } catch (e) {
+      if (visible) setErr(String(e));
+    }
+  };
+  useEffect(() => {
+    if (!visible) return;
+    let alive = true;
+    const tick = async () => {
+      try {
+        const next = await invoke<AutoState>("automation_state");
+        if (alive) setState(next);
+      } catch (e) {
+        if (alive) setErr(String(e));
+      }
+    };
+    void tick();
+    const timer = window.setInterval(tick, 400);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [visible]);
+  const act = async (fn: () => Promise<unknown>, ok = "") => {
+    setBusy(true);
+    setErr("");
+    setMsg("");
+    try {
+      const res = await fn();
+      if (typeof res === "string" && res) setMsg(res);
+      else if (ok) setMsg(ok);
+      await refresh();
+    } catch (e) {
+      setErr(String(e));
+      await refresh();
+    } finally {
+      setBusy(false);
+    }
+  };
+  if (!state) {
+    return (
+      <section className="auto-card">
+        <div className="auto-head">
+          <b>自动模式</b>
+          <small>正在读取…</small>
+        </div>
+        {err && <div className="notice err">{err}</div>}
+      </section>
+    );
+  }
+  const phase = state.phase;
+  const pending = state.pending;
+  return (
+    <section className="auto-card">
+      <div className="auto-head">
+        <b>自动模式</b>
+        <span className={`auto-phase auto-phase-${phase}`}>
+          {AUTO_PHASES[phase] ?? phase}
+        </span>
+      </div>
+      {!settings?.enabled && (
+        <div className="notice">
+          模型尚未启用，自动模式不会生成或发送。
+          <button className="secondary" onClick={onOpenModel}>
+            模型设置
+          </button>
+        </div>
+      )}
+      <label className="check auto-master">
+        <input
+          type="checkbox"
+          checked={state.enabled}
+          disabled={busy || !settings?.enabled}
+          onChange={(e) =>
+            act(() =>
+              invoke("automation_set_master", { enabled: e.target.checked }),
+            )
+          }
+        />
+        <span>自动模式总开关（默认关闭，仅对已绑定且开启的 1v1 客户生效）</span>
+      </label>
+      <div className="auto-session">
+        <div className="auto-session-title">
+          <b>{current?.title || currentTitle || "未识别当前微信会话"}</b>
+          <small>
+            {current?.bound
+              ? `已绑定客户：${current.customer}`
+              : liveBindable
+                ? "当前会话尚未绑定客户"
+                : "切到微信 1v1 聊天且身份清晰后可绑定"}
+          </small>
+        </div>
+        {current?.bound ? (
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={current.auto}
+              disabled={busy || current.paused}
+              onChange={(e) =>
+                act(() =>
+                  invoke("automation_set_customer_auto", {
+                    title: current.title,
+                    enabled: e.target.checked,
+                  }),
+                )
+              }
+            />
+            <span>对本客户开启自动回复（只回复开启后新收到的消息）</span>
+          </label>
+        ) : (
+          <div className="auto-bind">
+            <input
+              value={alias}
+              maxLength={60}
+              placeholder={currentTitle || "客户备注，如：林小姐"}
+              onChange={(e) => setAlias(e.target.value)}
+            />
+            <button
+              className="primary"
+              disabled={busy || !liveBindable || !currentTitle}
+              onClick={() =>
+                act(
+                  () =>
+                    invoke("automation_bind_current", {
+                      alias: alias.trim() || currentTitle,
+                    }),
+                  "已绑定当前客户；请确认备注后开启自动回复。",
+                )
+              }
+            >
+              绑定当前客户
+            </button>
+          </div>
+        )}
+      </div>
+      {current?.bound && current.paused && (
+        <div className="notice err auto-paused">
+          <b>自动模式已暂停：{current.pause_reason || "需人工确认"}</b>
+          {current.draft && (
+            <>
+              <p className="auto-draft">{current.draft}</p>
+              <button
+                className="secondary"
+                onClick={async () => {
+                  const ok = await navigator.clipboard
+                    .writeText(current.draft)
+                    .then(() => true)
+                    .catch(() => false);
+                  setMsg(ok ? "已复制草稿。" : "复制失败，请手动选中文字复制。");
+                }}
+              >
+                <Copy size={14} /> 复制草稿
+              </button>
+            </>
+          )}
+          <button
+            className="secondary"
+            disabled={busy}
+            onClick={() =>
+              act(
+                () => invoke("automation_resume", { title: current.title }),
+                "已恢复自动模式；仅处理之后新收到的客户消息。",
+              )
+            }
+          >
+            核对后恢复自动模式
+          </button>
+        </div>
+      )}
+      <p className="hint auto-detail">{state.detail}</p>
+      {state.generating && (
+        <div className="notice">
+          正在为「{state.generating}」生成回复（不阻塞倒计时与取消）…
+        </div>
+      )}
+      {pending && (
+        <div className="notice auto-pending">
+          <b>
+            即将自动发送给「{pending.customer}」（
+            {Math.max(0, Math.ceil(pending.remaining_ms / 1000))} 秒后可取消）
+          </b>
+          <p>{pending.text}</p>
+          <small>发送前会再次核对客户、前台窗口、输入框内容并校验发送结果。</small>
+          <button
+            className="secondary danger"
+            disabled={busy}
+            onClick={() =>
+              act(() => invoke("automation_cancel_pending"), "已取消本轮自动发送。")
+            }
+          >
+            取消发送
+          </button>
+        </div>
+      )}
+      <div className="auto-actions">
+        <button
+          className="secondary danger"
+          disabled={busy}
+          onClick={() =>
+            act(
+              () => invoke("automation_emergency_stop"),
+              "已紧急停止自动模式并取消待发送内容。",
+            )
+          }
+        >
+          <Pause size={14} /> 紧急停止
+        </button>
+        <button
+          className="secondary"
+          onClick={() => {
+            setMsg("");
+            void refresh();
+          }}
+        >
+          <RefreshCw size={14} /> 刷新状态
+        </button>
+      </div>
+      {state.bindings.length > 0 && (
+        <details className="auto-details">
+          <summary>已绑定客户（{state.bindings.length}）</summary>
+          {state.bindings.map((b) => (
+            <div className="auto-binding-row" key={b.title}>
+              <div>
+                <b>{b.customer}</b>
+                <small>{b.title}</small>
+              </div>
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={b.auto}
+                  disabled={busy || b.paused}
+                  onChange={(e) =>
+                    act(() =>
+                      invoke("automation_set_customer_auto", {
+                        title: b.title,
+                        enabled: e.target.checked,
+                      }),
+                    )
+                  }
+                />
+                <span>自动</span>
+              </label>
+              {b.paused && (
+                <button
+                  className="secondary"
+                  disabled={busy}
+                  onClick={() =>
+                    act(() =>
+                      invoke("automation_resume", { title: b.title }),
+                    )
+                  }
+                >
+                  恢复
+                </button>
+              )}
+            </div>
+          ))}
+        </details>
+      )}
+      {msg && <div className="notice ok">{msg}</div>}
+      {err && <div className="notice err">{err}</div>}
+      <details className="auto-audit" open={state.audit.length > 0 && state.audit.length <= 5}>
+        <summary>最近自动发送记录（{state.audit.length}）</summary>
+        {state.audit.length === 0 ? (
+          <small>暂无记录。仅在本机保存，不包含完整原始聊天。</small>
+        ) : (
+          <ul className="auto-audit-list">
+            {state.audit.map((a) => (
+              <li key={a.id}>
+                <div>
+                  <b>{AUTO_RESULTS[a.result] ?? a.result}</b>
+                  <small>
+                    {a.ts} · {a.customer}
+                    {a.model ? ` · ${a.model}` : ""}
+                  </small>
+                </div>
+                {a.text && <p>{a.text}</p>}
+                {a.detail && <small>{a.detail}</small>}
+              </li>
+            ))}
+          </ul>
+        )}
+        <div className="row">
+          <button
+            className="secondary"
+            disabled={busy || state.audit.length === 0}
+            onClick={() =>
+              act(() =>
+                invoke<string>("automation_export", { format: "json" }),
+              )
+            }
+          >
+            导出 JSON
+          </button>
+          <button
+            className="secondary"
+            disabled={busy || state.audit.length === 0}
+            onClick={() =>
+              act(() =>
+                invoke<string>("automation_export", { format: "csv" }),
+              )
+            }
+          >
+            导出 CSV
+          </button>
+          <button
+            className="secondary danger"
+            disabled={busy || state.audit.length === 0}
+            onClick={() => {
+              if (!window.confirm("清空本机自动发送审计记录？此操作不可恢复。")) return;
+              void act(
+                () => invoke("automation_clear_audit"),
+                "已清空本机自动发送记录。",
+              );
+            }}
+          >
+            清空记录
+          </button>
+        </div>
+      </details>
+    </section>
+  );
+}
+
 function AssistantPanel({
   visible,
   frame,
@@ -884,8 +1289,6 @@ function AssistantPanel({
   const currentFingerprint = conversationFingerprint(visibleLines);
   const lastSide =
     [...visibleLines].reverse().find((m) => m.text.trim())?.side ?? "";
-  const autoHandled = useRef(cached?.fingerprint ?? currentFingerprint);
-  const analyzeRef = useRef<(auto?: boolean) => Promise<void>>(async () => {});
   useEffect(
     () => () => {
       alive.current = false;
@@ -965,7 +1368,7 @@ function AssistantPanel({
     }
   };
 
-  const analyze = async (auto = false) => {
+  const analyze = async () => {
     const currentFrame = frameRef.current;
     if (!canAnalyze(currentFrame)) {
       setError("当前对话还没有可分析的文字，或客户身份尚未确认。");
@@ -999,23 +1402,6 @@ function AssistantPanel({
       setMemoryUsed(reply.memory_used);
       setAnalyzedFingerprint(requestFingerprint);
       setRestored(false);
-      if (auto && settingsRef.current?.auto_generate) {
-        const liveFrame = frameRef.current;
-        const liveLines = (liveFrame.result?.messages ?? [])
-          .filter((m) => m.text.trim())
-          .map(({ side, text }) => ({ side, text }));
-        if (
-          canFill(liveFrame, customer) &&
-          conversationFingerprint(liveLines) === requestFingerprint
-        ) {
-          const text = reply.analysis.replies.recommend.text.trim();
-          if (text) {
-            const copiedOk = await copyText(text);
-            if (!alive.current || mySeq !== seq.current) return;
-            await tryFill("recommend", text, requestFingerprint, copiedOk);
-          }
-        }
-      }
     } catch (e) {
       if (!alive.current || mySeq !== seq.current) return;
       setError(String(e));
@@ -1023,8 +1409,6 @@ function AssistantPanel({
       if (alive.current && mySeq === seq.current) setAnalyzing(false);
     }
   };
-  analyzeRef.current = analyze;
-
   const copyKind = async (kind: ReplyKind) => {
     if (!analysis) return;
     const ok = await copyText(analysis.replies[kind].text);
@@ -1082,42 +1466,6 @@ function AssistantPanel({
     }
   };
 
-  useEffect(() => {
-    if (!currentFingerprint) return;
-    if (!lastSide || lastSide !== "peer") {
-      if (autoHandled.current !== currentFingerprint) {
-        autoHandled.current = currentFingerprint;
-      }
-      return;
-    }
-    if (
-      !shouldAutoGenerate(
-        !!settings?.enabled,
-        !!settings?.auto_generate,
-        analyzing,
-        frameRef.current,
-        customer,
-        autoHandled.current,
-      )
-    ) {
-      return;
-    }
-    autoHandled.current = currentFingerprint;
-    const timer = window.setTimeout(() => {
-      void analyzeRef.current(true);
-    }, 1000);
-    return () => window.clearTimeout(timer);
-  }, [
-    currentFingerprint,
-    lastSide,
-    settings?.enabled,
-    settings?.auto_generate,
-    analyzing,
-    customer,
-    frame.status,
-    frame.result?.confidence,
-  ]);
-
   const saveStyle = async (kind: ReplyKind) => {
     if (!analysis) return;
     const text = analysis.replies[kind].text.trim();
@@ -1149,6 +1497,12 @@ function AssistantPanel({
           </button>
         )}
       </div>
+      <AutoPanel
+        visible={visible}
+        frame={frame}
+        settings={settings}
+        onOpenModel={onOpenModel}
+      />
       {!settings ? (
         <div className="notice">正在读取模型设置…</div>
       ) : !settings.enabled ? (

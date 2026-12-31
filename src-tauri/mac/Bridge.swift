@@ -1675,3 +1675,90 @@ public func sidecarSend(
     fillCallback(result.status, result.message, result.diagnostic, callback)
   }
 }
+
+/// Automatic-send entry used only by the app's user-enabled automation queue.
+/// Rechecks the expected customer, fills only an empty input, verifies the
+/// written text, posts one Return, and never retries. Called synchronously from
+/// Rust worker after its 5 second cancellable countdown and policy checks.
+@_cdecl("sidecar_auto_send")
+public func sidecarAutoSend(
+  _ expectedPtr: UnsafePointer<CChar>, _ textPtr: UnsafePointer<CChar>,
+  _ callback: @escaping @convention(c) (UnsafePointer<CChar>) -> Void
+) {
+  dispatchPrecondition(condition: .onQueue(.main))
+  let expected = normalizedTitle(String(cString: expectedPtr))
+  let text = String(cString: textPtr)
+  if expected.isEmpty || text.isEmpty {
+    fillCallback("unsafe", "自动发送暂停：内容或客户为空。", "input=empty", callback)
+    return
+  }
+  let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+  guard AXIsProcessTrustedWithOptions(options) else {
+    fillCallback(
+      "denied",
+      "自动发送暂停：请在系统设置 → 隐私与安全性 → 辅助功能 中允许会话助手（授权后需重新打开应用）。",
+      "permission=denied", callback)
+    return
+  }
+  guard
+    let running = NSRunningApplication.runningApplications(withBundleIdentifier: WeChatWindow.bundle)
+      .first(where: { !$0.isHidden })
+  else {
+    fillCallback("unsafe", "自动发送暂停：未找到微信窗口。", "wechat=notRunning", callback)
+    return
+  }
+  Task { @MainActor in
+    guard let liveTitle = await capTitle() else {
+      fillCallback(
+        "unsafe", "自动发送暂停：无法确认微信当前会话。",
+        "title=unreadable", callback)
+      return
+    }
+    guard !liveTitle.isEmpty, liveTitle == expected else {
+      fillCallback(
+        "mismatch", "自动发送暂停：微信当前会话已切换或不是待发送客户。",
+        "title=mismatch", callback)
+      return
+    }
+    guard let target = WeChatWindow.current() else {
+      fillCallback("unsafe", "自动发送暂停：未找到可见微信窗口。", "window=none", callback)
+      return
+    }
+    _ = running.activate(options: [.activateAllWindows])
+    guard await waitFrontmost(running) else {
+      fillCallback("unsafe", "自动发送暂停：未能将微信切到前台。", "front=timeout", callback)
+      return
+    }
+    guard let afterTarget = WeChatWindow.current(), afterTarget.id == target.id else {
+      fillCallback("unsafe", "自动发送暂停：激活微信后窗口已切换。", "window=changed", callback)
+      return
+    }
+    guard let titleAfter = await capTitle(), titleAfter == expected else {
+      fillCallback(
+        "mismatch", "自动发送暂停：微信当前会话已切换或不是待发送客户。",
+        "title=changedAfterActivate", callback)
+      return
+    }
+    let fill = await performFill(running, text, target)
+    guard fill.status == "filled" else {
+      fillCallback(fill.status, "自动发送暂停：" + fill.message, fill.diagnostic, callback)
+      return
+    }
+    let sent = await performSend(running, text, target)
+    switch sent.status {
+    case "sent":
+      fillCallback(
+        "sent", "已自动发送给当前客户，请核对微信。",
+        sent.diagnostic, callback)
+    case "sent_unverified":
+      fillCallback(
+        "sent_unverified",
+        "自动发送结果待核对：" + sent.message,
+        sent.diagnostic, callback)
+    default:
+      fillCallback(
+        sent.status, "自动发送暂停：" + sent.message,
+        sent.diagnostic, callback)
+    }
+  }
+}

@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod automation;
 mod llm;
 mod memory;
 mod platform;
@@ -12,26 +13,29 @@ use std::sync::Mutex;
 use tauri::{Manager, WebviewWindow};
 
 #[derive(Deserialize, Serialize, Clone)]
-struct Message {
-    side: String,
-    text: String,
-    score: f32,
+pub struct Message {
+    pub side: String,
+    pub text: String,
+    pub score: f32,
 }
 #[derive(Deserialize, Serialize, Clone)]
-struct Readout {
-    title: String,
-    confidence: f32,
-    inset: u32,
-    messages: Vec<Message>,
+pub struct Readout {
+    pub title: String,
+    pub confidence: f32,
+    pub inset: u32,
+    pub messages: Vec<Message>,
 }
 #[derive(Deserialize, Serialize, Clone)]
-struct Snapshot {
-    status: String,
-    source: String,
-    window: u32,
-    revision: u64,
-    dock: String,
-    result: Option<Readout>,
+pub struct Snapshot {
+    pub status: String,
+    pub source: String,
+    pub window: u32,
+    pub revision: u64,
+    pub dock: String,
+    pub result: Option<Readout>,
+}
+pub(crate) fn current_snapshot() -> Option<Snapshot> {
+    CURRENT.lock().ok().and_then(|s| s.clone())
 }
 static CURRENT: Mutex<Option<Snapshot>> = Mutex::new(None);
 fn publish(mut new: Snapshot) {
@@ -109,7 +113,7 @@ impl SettingsEdit {
     }
 }
 
-fn is_local_endpoint(endpoint: &str) -> bool {
+pub(crate) fn is_local_endpoint(endpoint: &str) -> bool {
     let rest = endpoint
         .trim()
         .strip_prefix("http://")
@@ -178,7 +182,7 @@ struct ChatReply {
     memory_used: usize,
 }
 
-fn memory_db() -> Result<sqlite::Db, String> {
+pub(crate) fn memory_db() -> Result<sqlite::Db, String> {
     let dir = store::data_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建数据目录：{e}"))?;
     memory::init(&dir.join("memory.db").to_string_lossy())
@@ -338,6 +342,7 @@ async fn fill_reply(
     }
     let snapshot = CURRENT.lock().ok().and_then(|s| s.clone());
     check_fill_target(snapshot.as_ref(), &customer)?;
+    automation::note_manual(&customer, &text);
     // The Swift fill callback needs the main loop alive, so never block the main thread here.
     tauri::async_runtime::spawn_blocking(move || Desktop::fill(&app, &customer, &text))
         .await
@@ -366,6 +371,7 @@ async fn send_reply(
     }
     let snapshot = CURRENT.lock().ok().and_then(|s| s.clone());
     check_send_target(snapshot.as_ref(), &customer)?;
+    automation::note_manual(&customer, &text);
     tauri::async_runtime::spawn_blocking(move || Desktop::send(&app, &customer, &text))
         .await
         .map_err(|e| format!("发送任务失败，请立即核对微信：{e}"))?
@@ -388,7 +394,16 @@ fn main() {
             memory_style_save,
             memory_style_list,
             fill_reply,
-            send_reply
+            send_reply,
+            automation::automation_state,
+            automation::automation_set_master,
+            automation::automation_bind_current,
+            automation::automation_set_customer_auto,
+            automation::automation_resume,
+            automation::automation_cancel_pending,
+            automation::automation_emergency_stop,
+            automation::automation_clear_audit,
+            automation::automation_export
         ])
         .setup(|app| {
             let w = app.get_webview_window("main").unwrap();
@@ -397,6 +412,7 @@ fn main() {
             if std::env::args().any(|v| v == "--sample") {
                 Desktop::control(w, 2, 0, 0)?;
             }
+            automation::spawn_worker(app.handle().clone());
             Ok(())
         })
         .run(tauri::generate_context!())

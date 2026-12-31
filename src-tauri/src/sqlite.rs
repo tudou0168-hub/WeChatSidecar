@@ -71,7 +71,7 @@ impl Db {
             return Err(msg);
         }
         let db = Db { raw };
-        db.exec("PRAGMA foreign_keys = ON")?;
+        db.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 3000;")?;
         Ok(db)
     }
 

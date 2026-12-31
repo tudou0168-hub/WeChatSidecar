@@ -26,6 +26,13 @@ pub trait WindowReader {
             diagnostic: None,
         })
     }
+    fn auto_send(_app: &AppHandle, _expected_customer: &str, _text: &str) -> Result<FillOutcome, String> {
+        Ok(FillOutcome {
+            status: "unsupported".into(),
+            message: "当前系统不支持自动发送，请手动处理。".into(),
+            diagnostic: None,
+        })
+    }
 }
 pub struct Desktop;
 #[cfg(target_os = "macos")]
