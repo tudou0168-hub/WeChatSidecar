@@ -28,13 +28,17 @@ import { textIncludes } from "./upstream/wxhelper/tools";
 import {
   REPLY_KINDS,
   REPLY_LABELS,
+  cacheAnalysis,
   canAnalyze,
   canFill,
+  conversationFingerprint,
   customerLocked,
   fillOutcomeMessage,
   frameCustomerKey,
+  isCacheStale,
   updateReply,
   type Analysis,
+  type AnalysisCacheEntry,
   type ChatReply,
   type FillOutcome,
   type ImportResult,
@@ -42,6 +46,8 @@ import {
   type ReplyKind,
   type SettingsView,
 } from "./assistant";
+
+const analysisCache = new Map<string, AnalysisCacheEntry>();
 import "./style.css";
 
 const initial: Frame = {
@@ -788,9 +794,13 @@ function AssistantPanel({
 }) {
   const r = frame.result;
   const customer = (r?.title ?? "").trim();
-  const [instruction, setInstruction] = useState("");
-  const [analysis, setAnalysis] = useState<Analysis | null>(null);
-  const [memoryUsed, setMemoryUsed] = useState(0);
+  const cacheKey = frameCustomerKey(frame);
+  const cached = analysisCache.get(cacheKey);
+  const [instruction, setInstruction] = useState(cached?.instruction ?? "");
+  const [analysis, setAnalysis] = useState<Analysis | null>(cached?.analysis ?? null);
+  const [memoryUsed, setMemoryUsed] = useState(cached?.memoryUsed ?? 0);
+  const [analyzedFingerprint, setAnalyzedFingerprint] = useState(cached?.fingerprint ?? "");
+  const [restored, setRestored] = useState(!!cached?.analysis);
   const [analyzing, setAnalyzing] = useState(false);
   const [error, setError] = useState("");
   const [msg, setMsg] = useState("");
@@ -799,6 +809,10 @@ function AssistantPanel({
   const [accessDenied, setAccessDenied] = useState(false);
   const seq = useRef(0);
   const alive = useRef(true);
+  const visibleLines = (r?.messages ?? [])
+    .filter((m) => m.text.trim())
+    .map(({ side, text }) => ({ side, text }));
+  const stale = !!analysis && isCacheStale({ fingerprint: analyzedFingerprint }, visibleLines);
   useEffect(
     () => () => {
       alive.current = false;
@@ -806,6 +820,15 @@ function AssistantPanel({
     },
     [],
   );
+  useEffect(() => {
+    if (!analysis || !cacheKey) return;
+    cacheAnalysis(analysisCache, cacheKey, {
+      analysis,
+      instruction: instruction.slice(0, 300),
+      memoryUsed,
+      fingerprint: analyzedFingerprint,
+    });
+  }, [analysis, instruction, memoryUsed, analyzedFingerprint, cacheKey]);
 
   const analyze = async () => {
     if (!canAnalyze(frame)) {
@@ -821,11 +844,8 @@ function AssistantPanel({
     setError("");
     setMsg("");
     setStyleSaved([]);
-    const messages: Pick<Message, "side" | "text">[] = (
-      r?.messages ?? []
-    )
-      .filter((m) => m.text.trim())
-      .map(({ side, text }) => ({ side, text }));
+    const messages: Pick<Message, "side" | "text">[] = visibleLines;
+    const requestFingerprint = conversationFingerprint(messages);
     try {
       const reply = await invoke<ChatReply>("analyze_chat", {
         req: {
@@ -837,6 +857,8 @@ function AssistantPanel({
       if (!alive.current || mySeq !== seq.current) return;
       setAnalysis(reply.analysis);
       setMemoryUsed(reply.memory_used);
+      setAnalyzedFingerprint(requestFingerprint);
+      setRestored(false);
     } catch (e) {
       if (!alive.current || mySeq !== seq.current) return;
       setError(String(e));
@@ -867,11 +889,13 @@ function AssistantPanel({
     } catch {
       copiedOk = false;
     }
-    if (!canFill(frame, customer)) {
+    if (!canFill(frame, customer) || stale) {
       setMsg(
         fillOutcomeMessage(
           "stale",
-          "客户或识别状态已变化，未填入；",
+          stale
+            ? "当前对话已更新，请先重新生成再填入；"
+            : "客户或识别状态已变化，未填入；",
           copiedOk,
         ),
       );
@@ -960,6 +984,16 @@ function AssistantPanel({
             <p className="hint">当前对话没有可分析的文字。</p>
           )}
           {error && <div className="notice err">{error}</div>}
+          {analysis && restored && !stale && (
+            <div className="notice ok">
+              已恢复该客户上次分析结果，对话未变化，可直接编辑、复制或放进微信。
+            </div>
+          )}
+          {analysis && stale && (
+            <div className="notice">
+              已恢复该客户上次分析结果，但当前对话已有更新；仅供查看或复制，重新生成后才能放进微信。
+            </div>
+          )}
           {analysis && (
             <>
               <InternalAnalysis analysis={analysis} />
@@ -971,7 +1005,7 @@ function AssistantPanel({
                     text={analysis.replies[kind].text}
                     basis={analysis.replies[kind].basis}
                     copied={copiedKind === kind}
-                    canFillNow={canFill(frame, customer)}
+                    canFillNow={canFill(frame, customer) && !stale}
                     styleSaved={styleSaved.includes(kind)}
                     styleLearning={settings.style_learning}
                     onChange={(v) =>

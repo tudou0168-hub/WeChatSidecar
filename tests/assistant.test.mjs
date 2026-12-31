@@ -1,11 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  ANALYSIS_CACHE_LIMIT,
+  cacheAnalysis,
   canAnalyze,
   canFill,
+  conversationFingerprint,
   customerLocked,
   fillOutcomeMessage,
   frameCustomerKey,
+  isCacheStale,
   shouldAcceptResult,
   updateReply,
 } from "../src/assistant.ts";
@@ -76,4 +80,35 @@ test("fill failures keep the copied fallback and never report sent", () => {
     assert.doesNotMatch(msg, /已发送/);
     assert.match(fillOutcomeMessage(status, "未覆盖；", false), /手动选中/);
   }
+});
+
+test("analysis cache remembers same customer and marks updated chat stale", () => {
+  const lines = [
+    { side: "peer", text: "先看一台，含税报价" },
+    { side: "me", text: "方便说下型号吗" },
+  ];
+  const entry = {
+    analysis: { replies: { recommend: { text: "推荐" }, empathize: { text: "共情" }, advance: { text: "推进" } } },
+    instruction: "先别报价",
+    memoryUsed: 2,
+    fingerprint: conversationFingerprint(lines),
+  };
+  const cache = new Map();
+  const keyA = frameCustomerKey(frame("客户甲"));
+  const keyB = frameCustomerKey(frame("客户乙"));
+  cacheAnalysis(cache, keyA, entry);
+  cacheAnalysis(cache, keyB, { ...entry, instruction: "乙的补充" });
+  assert.equal(cache.get(keyA).instruction, "先别报价");
+  assert.equal(cache.get(keyB).instruction, "乙的补充");
+  assert.equal(isCacheStale(cache.get(keyA), lines), false);
+  assert.equal(
+    isCacheStale(cache.get(keyA), [...lines, { side: "peer", text: "交期多久" }]),
+    true,
+  );
+  for (let i = 0; i < ANALYSIS_CACHE_LIMIT + 2; i++) {
+    cacheAnalysis(cache, `k${i}`, { ...entry, fingerprint: keyA });
+  }
+  assert.equal(cache.size, ANALYSIS_CACHE_LIMIT);
+  assert.equal(cache.has(keyA), false);
+  assert.equal(cache.has(keyB), false);
 });

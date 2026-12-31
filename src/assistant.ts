@@ -17,6 +17,14 @@ export type Analysis = {
   replies: Record<ReplyKind, Reply>;
 };
 export type ChatReply = { analysis: Analysis; memory_used: number };
+export type ChatLine = { side: string; text: string };
+export type AnalysisCacheEntry = {
+  analysis: Analysis;
+  instruction: string;
+  memoryUsed: number;
+  fingerprint: string;
+};
+export const ANALYSIS_CACHE_LIMIT = 8;
 export type FillOutcome = { status: string; message: string };
 export type SettingsView = {
   endpoint: string;
@@ -83,6 +91,42 @@ export function canFill(frame: Frame, analysisCustomer: string): boolean {
     analysisCustomer.trim().length > 0 &&
     frameCustomerKey(frame).length > 0
   );
+}
+
+/** Stable-ish local fingerprint of the visible lines; used to mark restored analysis stale. */
+export function conversationFingerprint(messages: ChatLine[]): string {
+  let h = 2166136261;
+  for (const m of messages) {
+    const line = `${m.side}\u0001${m.text.trim()}\u0002`;
+    for (let i = 0; i < line.length; i++) {
+      h ^= line.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+  }
+  return `${messages.length}:${(h >>> 0).toString(36)}`;
+}
+
+/** Keep only recent customer entries in memory; never persisted to disk. */
+export function cacheAnalysis(
+  cache: Map<string, AnalysisCacheEntry>,
+  key: string,
+  entry: AnalysisCacheEntry,
+): void {
+  if (!key) return;
+  cache.delete(key);
+  cache.set(key, entry);
+  while (cache.size > ANALYSIS_CACHE_LIMIT) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+}
+
+export function isCacheStale(
+  entry: Pick<AnalysisCacheEntry, "fingerprint">,
+  messages: ChatLine[],
+): boolean {
+  return entry.fingerprint !== conversationFingerprint(messages);
 }
 
 export function updateReply(

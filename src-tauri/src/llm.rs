@@ -244,6 +244,11 @@ fn temp_body(body: &str) -> Result<String, String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
+pub struct ChatCompletion {
+    pub content: String,
+    pub truncated: bool,
+}
+
 /// OpenAI-compatible Chat Completions call via system curl. The key is passed through
 /// curl's stdin config so it does not appear in process arguments.
 pub fn call_chat(
@@ -251,7 +256,7 @@ pub fn call_chat(
     key: &str,
     request_body: &str,
     timeout_secs: u32,
-) -> Result<String, String> {
+) -> Result<ChatCompletion, String> {
     if key.contains('\n') || key.contains('\r') {
         return Err("密钥格式不正确".into());
     }
@@ -327,13 +332,22 @@ pub fn call_chat(
     }
     let v: serde_json::Value =
         serde_json::from_str(body).map_err(|_| "模型服务返回的不是有效 JSON".to_string())?;
-    let msg = v
+    let choice = v
         .get("choices")
         .and_then(|c| c.get(0))
-        .and_then(|c| c.get("message"))
         .ok_or_else(|| "模型响应缺少 choices/message".to_string())?;
+    let msg = choice
+        .get("message")
+        .ok_or_else(|| "模型响应缺少 choices/message".to_string())?;
+    let truncated = choice
+        .get("finish_reason")
+        .and_then(|f| f.as_str())
+        == Some("length");
     if let Some(content) = msg.get("content").and_then(|c| c.as_str()) {
-        return Ok(content.to_string());
+        return Ok(ChatCompletion {
+            content: content.to_string(),
+            truncated,
+        });
     }
     if let Some(parts) = msg.get("content").and_then(|c| c.as_array()) {
         let joined: String = parts
@@ -342,7 +356,10 @@ pub fn call_chat(
             .collect::<Vec<_>>()
             .join("");
         if !joined.is_empty() {
-            return Ok(joined);
+            return Ok(ChatCompletion {
+                content: joined,
+                truncated,
+            });
         }
     }
     Err("模型没有返回文本内容".into())
@@ -399,6 +416,63 @@ fn parse_reply(v: Option<&serde_json::Value>) -> Reply {
     }
 }
 
+/// Some models close the root object too early, e.g. `"},"replies"`. As a fallback
+/// after normal parsing fails, try removing that premature brace before known keys.
+fn brace_depth_before(s: &str, end: usize) -> i32 {
+    let mut depth = 0;
+    let mut in_str = false;
+    let mut escaped = false;
+    for &b in &s.as_bytes()[..end] {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+        } else {
+            match b {
+                b'"' => in_str = true,
+                b'{' => depth += 1,
+                b'}' => depth -= 1,
+                _ => {}
+            }
+        }
+    }
+    depth
+}
+
+fn repair_early_close(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    for key in ["needs", "emotion", "budget", "missing", "risk", "replies"] {
+        let needle = format!("\"{key}\"");
+        let mut offset = 0;
+        while let Some(found) = s[offset..].find(&needle) {
+            let pos = offset + found;
+            let mut i = pos;
+            while i > 0 && bytes[i - 1].is_ascii_whitespace() {
+                i -= 1;
+            }
+            if i > 0 && bytes[i - 1] == b',' {
+                let mut j = i - 1;
+                while j > 0 && bytes[j - 1].is_ascii_whitespace() {
+                    j -= 1;
+                }
+                if j > 0 && bytes[j - 1] == b'}' && brace_depth_before(s, j - 1) == 1 {
+                    let mut candidate = String::with_capacity(s.len());
+                    candidate.push_str(&s[..j - 1]);
+                    candidate.push_str(&s[j..]);
+                    out.push(candidate);
+                }
+            }
+            offset = pos + needle.len();
+        }
+    }
+    out
+}
+
 pub fn parse_analysis(content: &str) -> Result<Analysis, String> {
     let trimmed = content.trim();
     let cleaned = if trimmed.starts_with("```") {
@@ -422,8 +496,15 @@ pub fn parse_analysis(content: &str) -> Result<Analysis, String> {
     if end <= start {
         return Err("模型返回格式不正确，请重试".into());
     }
-    let v: serde_json::Value = serde_json::from_str(&cleaned[start..=end])
-        .map_err(|_| "模型返回的 JSON 不完整，请重试".to_string())?;
+    let slice = &cleaned[start..=end];
+    let parsed = match serde_json::from_str::<serde_json::Value>(slice) {
+        Ok(v) => Ok(v),
+        Err(e) => repair_early_close(slice)
+            .iter()
+            .find_map(|repaired| serde_json::from_str::<serde_json::Value>(repaired).ok())
+            .ok_or(e),
+    };
+    let v = parsed.map_err(|_| "模型返回的 JSON 不完整或格式有误，请重试".to_string())?;
     let replies_v = v.get("replies");
     let replies = Replies {
         recommend: parse_reply(replies_v.and_then(|r| r.get("recommend"))),
@@ -489,17 +570,39 @@ pub fn analyze(
     if messages.is_empty() {
         return Err("当前没有可分析的对话文字".into());
     }
-    let user = build_user_prompt(customer, messages, instruction, memory, style);
-    let body = completion_body(&settings.model, SYSTEM_PROMPT, &user, 1600);
-    let content = call_chat(&settings.endpoint, key, &body, 60)?;
-    parse_analysis(&content)
+    let user = build_user_prompt(customer, messages, instruction, memory, style)
+        .trim()
+        .to_string();
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        let prompt = if attempt == 0 {
+            user.clone()
+        } else {
+            format!(
+                "{user}\n\n上一次输出不是合法完整的 JSON（{last_err}）。请严格只输出一个 JSON 对象：键的顺序依次为 needs、emotion、budget、missing、risk、replies；risk 的值后面必须是英文逗号再接 \"replies\"，不要提前闭合对象；字符串内不要使用未转义英文双引号或换行；不要 Markdown 代码块。"
+            )
+        };
+        let body = completion_body(&settings.model, SYSTEM_PROMPT, &prompt, 2400);
+        let reply = call_chat(&settings.endpoint, key, &body, 60)?;
+        if reply.truncated {
+            last_err = "输出达到长度上限被截断".into();
+            continue;
+        }
+        match parse_analysis(&reply.content) {
+            Ok(a) => return Ok(a),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(format!(
+        "模型返回的 JSON 不完整或格式有误（已自动重试 1 次）：{last_err}"
+    ))
 }
 
 pub fn test_connection(settings: &Settings, key: &str) -> Result<String, String> {
     settings.validate()?;
     // Reasoning models may spend tokens on reasoning_content before final content.
     let body = completion_body(&settings.model, "You are a connection test. Reply with OK.", "OK", 256);
-    let content = call_chat(&settings.endpoint, key, &body, 20)?;
+    let content = call_chat(&settings.endpoint, key, &body, 20)?.content;
     let text = content.trim();
     if text.is_empty() {
         return Err("服务有响应但内容为空，请核对模型名称".into());
@@ -536,7 +639,32 @@ mod tests {
     }
 
     fn completion(content: &str) -> String {
-        serde_json::json!({"choices":[{"message":{"role":"assistant","content":content}}]}).to_string()
+        completion_with_finish(content, "stop")
+    }
+
+    fn completion_with_finish(content: &str, finish: &str) -> String {
+        serde_json::json!({"choices":[{"message":{"role":"assistant","content":content},"finish_reason":finish}]}).to_string()
+    }
+
+    fn mock_many(responses: Vec<String>) -> (String, thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let mut requests = Vec::new();
+            for body in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 65536];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                requests.push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let out = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(out.as_bytes());
+            }
+            requests
+        });
+        (format!("http://{addr}/v1"), handle)
     }
 
     #[test]
@@ -579,6 +707,13 @@ mod tests {
         assert!(parse_analysis(&fenced).is_ok());
         assert!(parse_analysis(r#"{"replies":{"recommend":{"text":"只有一条"}}}"#).is_err());
         assert!(parse_analysis("我不知道").is_err());
+        // Captured real model output shape: an extra `}` right after risk before replies.
+        let early_close = r#"{"needs":["报价"],"emotion":{"label":"务实","evidence":"先看一台"},"budget":{"clue":"","evidence":""},"missing":["型号"],"risk":"需核实"},"replies":{"recommend":{"text":"推荐"},"empathize":{"text":"共情"},"advance":{"text":"推进"}}}"#;
+        let fixed = parse_analysis(early_close).unwrap();
+        assert_eq!(fixed.replies.advance.text, "推进");
+        assert_eq!(fixed.risk, "需核实");
+        let early_budget = r#"{"needs":["报价"],"emotion":{"label":"","evidence":""},"budget":{"clue":"","evidence":""}},"missing":["型号"],"risk":"需核实","replies":{"recommend":{"text":"推荐"},"empathize":{"text":"共情"},"advance":{"text":"推进"}}}"#;
+        assert_eq!(parse_analysis(early_budget).unwrap().missing, vec!["型号"]);
     }
 
     #[test]
@@ -612,11 +747,29 @@ mod tests {
         assert!(err.contains("boom"));
         let _ = handle.join();
 
-        let (url, handle) = mock_once("200 OK", &completion("这不是JSON"));
+        let (url, handle) = mock_many(vec![completion("这不是JSON"), completion("这不是JSON")]);
         s.endpoint = url;
         let err = analyze(&s, "", "客户", &[ChatMessage { side: "peer".into(), text: "x".into() }], "", &[], &[]).unwrap_err();
-        assert!(err.contains("JSON") || err.contains("格式"));
-        let _ = handle.join();
+        assert!(err.contains("已自动重试"));
+        let requests = handle.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].contains("上一次输出不是合法完整的 JSON"));
+
+        let ok_json = r#"{"needs":[],"emotion":{"label":"","evidence":""},"budget":{"clue":"","evidence":""},"missing":[],"risk":"","replies":{"recommend":{"text":"推荐"},"empathize":{"text":"共情"},"advance":{"text":"推进"}}}"#;
+        let (url, handle) = mock_many(vec![completion("这不是JSON"), completion(ok_json)]);
+        s.endpoint = url;
+        let a = analyze(&s, "", "客户", &[ChatMessage { side: "peer".into(), text: "x".into() }], "", &[], &[]).unwrap();
+        assert_eq!(a.replies.recommend.text, "推荐");
+        assert_eq!(handle.join().unwrap().len(), 2);
+
+        let (url, handle) = mock_many(vec![
+            completion_with_finish("{\"needs\":[", "length"),
+            completion(ok_json),
+        ]);
+        s.endpoint = url;
+        let a = analyze(&s, "", "客户", &[ChatMessage { side: "peer".into(), text: "x".into() }], "", &[], &[]).unwrap();
+        assert_eq!(a.replies.empathize.text, "共情");
+        assert_eq!(handle.join().unwrap().len(), 2);
 
         // Closed port = network failure.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
